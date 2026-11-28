@@ -443,7 +443,12 @@ enum CherryTabEnvironment {
         CherryControl.controlMachineEnvironmentKey,
         "CHERRY_SESSION_ID", "CHERRY_BOOTSTRAP_ZDOTDIR",
         "CHERRY_ORIGINAL_ZDOTDIR", "CHERRY_STARTUP_COMMAND", "CHERRY_EMIT_OSC133",
-        "CHERRY_TERM_PROGRAM", "INSIDE_CHERRY", TabCLIDirectory.environmentKey
+        "CHERRY_TERM_PROGRAM", "INSIDE_CHERRY", TabCLIDirectory.environmentKey,
+        ProgramResume.fileEnvironmentKey,
+        // The program resume token of the terminal Cherry was started from
+        // (OSC 7577): a terminal never passes its token on. A persistent
+        // session's holder sets its own; a native tab has none.
+        ProgramResume.tokenEnvironmentKey,
     ]
 
     /// What an agent CLI sets for the programs it runs (Claude Code's Bash

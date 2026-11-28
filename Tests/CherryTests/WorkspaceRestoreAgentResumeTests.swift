@@ -365,3 +365,254 @@ private func runShellScript(_ script: String, in directory: URL) throws -> Remot
     #expect(await harness.fake.wait { harness.configurations.value.count == launches + 1 })
     #expect(harness.configurations.value.last?.startupCommand == "claude '--resume' '\(cleared)'")
 }
+
+// MARK: - Program resume (OSC 7577)
+
+/// `info` as the host reports it once its program said how to resume it.
+private func reportingResume(_ info: HostedSessionInfo, _ resume: ProgramResume?) throws -> HostedSessionInfo {
+    var object = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(info)) as? [String: Any])
+    object["program_resume"] = try resume.map { try JSONSerialization.jsonObject(with: JSONEncoder().encode($0)) }
+    return try JSONDecoder().decode(HostedSessionInfo.self, from: JSONSerialization.data(withJSONObject: object))
+}
+
+@Test @MainActor func aProgramThatReportedHowToResumeItComesBackThatWayAfterItsHolderDied() async throws {
+    let harness = try PersistentHarness()
+    let files = try canonicalTemporaryDirectory("cherry-program-resume")
+    ProgramResumeFiles.directoryForTesting = files
+    ProgramResumeFiles.cliPathForTesting = "/opt/cherry it's/cherry"
+    let workspace = TerminalWorkspace(projectRoot: harness.project.path, createInitialSession: false, backendPolicy: harness.policy)
+    defer {
+        workspace.closeAllSessions(intent: .windowClosed)
+        harness.cleanUp()
+        ProgramResumeFiles.directoryForTesting = nil
+        ProgramResumeFiles.cliPathForTesting = nil
+        try? FileManager.default.removeItem(at: files)
+    }
+    let shell = workspace.addSession(title: "Shell")
+    let agent = workspace.addAgentSession(
+        agent: AgentToolDefinition(name: "Claude", command: "claude", arguments: ""), projectRoot: harness.project.path
+    )
+    #expect(await harness.waitUntilAttached(shell))
+    #expect(await harness.waitUntilAttached(agent))
+    let directory = harness.project.path
+    let editor = ProgramResume(argv: ["nvim", "-S", "$(reboot); x"], cwd: directory, cwdReported: true)
+    let claude = ProgramResume(argv: ["/usr/local/bin/claude", "--resume", "abc"])
+    for (tab, resume) in [(shell, editor), (agent, claude)] {
+        let id = try #require(tab.persistentSession?.sessionID)
+        let info = try reportingResume(try #require(harness.fake.sessions.first { $0.id == id }), resume)
+        harness.fake.sessions = harness.fake.sessions.map { $0.id == id ? info : $0 }
+        harness.fake.connections.last(where: { !$0.isClosed })?.push(.event(.changed(info)))
+    }
+    #expect(await harness.fake.wait { shell.programResume == editor && agent.programResume == claude })
+    // Saved with the tab, and read back.
+    let record = WorkspaceSessionRecord(session: shell, restoredRecord: nil)
+    #expect(try JSONDecoder().decode(WorkspaceSessionRecord.self, from: JSONEncoder().encode(record)).programResume == editor)
+    // Nothing to resume while it runs.
+    #expect(shell.programToResume == nil)
+
+    for tab in [shell, agent] {
+        harness.reportLostHolder(of: try #require(tab.persistentSession?.sessionID))
+    }
+    #expect(await harness.fake.wait { !shell.isRunning && !agent.isRunning })
+    #expect(shell.programToResume == editor)
+    #expect(agent.programToResume == claude)
+    let launches = harness.configurations.value.count
+    #expect(shell.restart())
+    #expect(agent.restart())
+    #expect(await harness.fake.wait { harness.configurations.value.count == launches + 2 })
+    func configuration(_ tab: TerminalSession) throws -> ShellProcessController.Configuration {
+        try #require(harness.configurations.value.last { $0.processID == tab.id.uuidString })
+    }
+    // The command goes in a file of its arguments, never shell text.
+    let written = try FileManager.default.contentsOfDirectory(at: files, includingPropertiesForKeys: nil)
+    #expect(written.count == 2)
+    let contents = try Set(written.map { try Data(contentsOf: $0) })
+    #expect(contents == [Data("nvim\0-S\0$(reboot); x\0".utf8), Data("/usr/local/bin/claude\0--resume\0abc\0".utf8)])
+    for file in written {
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+    }
+    let agentFile = try #require(written.first { try Data(contentsOf: $0).starts(with: Data("/usr".utf8)) })
+    // An agent's tab runs it as its program, instead of its command.
+    #expect(try configuration(agent).startupCommand == "'/opt/cherry it'\\''s/cherry' host resume '\(agentFile.path)'")
+    let shellLaunch = try configuration(shell)
+    if ShellProcessController.defaultShellName == "zsh" {
+        // A zsh terminal's shell runs it at its first prompt.
+        #expect(shellLaunch.environment[ProgramResume.fileEnvironmentKey].map { $0.hasPrefix(files.path) } == true)
+        #expect(shellLaunch.startupCommand == nil)
+    }
+    #expect(shellLaunch.workingDirectory == directory)
+    // Once: the new program reports again, or nothing resumes it.
+    #expect(shell.programToResume == nil && shell.programResume == nil)
+}
+
+@Test func aResumeRecordWhoseDirectoryIsGoneOrProgramIsRelativeIsNotRun() throws {
+    #expect(ProgramResume(argv: ["nvim"]).isRunnable)
+    #expect(ProgramResume(argv: ["nvim"], cwd: "/no/such/folder").isRunnable)
+    #expect(!ProgramResume(argv: ["nvim"], cwd: "/no/such/folder", cwdReported: true).isRunnable)
+    #expect(!ProgramResume(argv: ["./run.sh"]).isRunnable)
+    #expect(!ProgramResume(argv: ["-i"]).isRunnable)
+    #expect(!ProgramResume(argv: []).isRunnable)
+    // Shown with each argument quoted and without invisible formatting.
+    #expect(ProgramResume(argv: ["nvim", "a b", "x\u{202E}y"]).displayCommand == "nvim 'a b' xy")
+}
+
+// MARK: - Resuming by itself (resume rules)
+
+@Test @MainActor func aProgramARuleTrustsResumesByItselfOnceAndOneNoRuleTrustsWaitsForResume() async throws {
+    let harness = try PersistentHarness()
+    let files = try canonicalTemporaryDirectory("cherry-program-resume")
+    let sessions = try canonicalTemporaryDirectory("cherry-nvim-sessions")
+    ProgramResumeFiles.directoryForTesting = files
+    ProgramResumeFiles.cliPathForTesting = "/opt/cherry/cherry"
+    var policy = harness.policy
+    let rules = ProgramResumeRuleSettings(
+        custom: [CustomProgramResumeRule(command: "nvim -S <path under \(sessions.path)>")]
+    ).rules(automatic: true)
+    policy.programResumeRules = { rules }
+    let workspace = TerminalWorkspace(projectRoot: harness.project.path, createInitialSession: false, backendPolicy: policy)
+    defer {
+        workspace.closeAllSessions(intent: .windowClosed)
+        harness.cleanUp()
+        ProgramResumeFiles.directoryForTesting = nil
+        ProgramResumeFiles.cliPathForTesting = nil
+        [files, sessions].forEach { try? FileManager.default.removeItem(at: $0) }
+    }
+    let trusted = workspace.addSession(title: "Trusted")
+    let untrusted = workspace.addSession(title: "Untrusted")
+    #expect(await harness.waitUntilAttached(trusted))
+    #expect(await harness.waitUntilAttached(untrusted))
+    func report(_ tab: TerminalSession, _ file: String) throws -> ProgramResume {
+        let resume = ProgramResume(argv: ["nvim", "-S", file], launch: ["nvim"], parents: ["-zsh"])
+        let id = try #require(tab.persistentSession?.sessionID)
+        let info = try reportingResume(try #require(harness.fake.sessions.first { $0.id == id }), resume)
+        harness.fake.sessions = harness.fake.sessions.map { $0.id == id ? info : $0 }
+        harness.fake.connections.last(where: { !$0.isClosed })?.push(.event(.changed(info)))
+        return resume
+    }
+    let work = try report(trusted, sessions.appendingPathComponent("work.vim").path)
+    let elsewhere = try report(untrusted, "/tmp/elsewhere.vim")
+    #expect(await harness.fake.wait { trusted.programResume == work && untrusted.programResume == elsewhere })
+    let launches = harness.configurations.value.count
+
+    for tab in [trusted, untrusted] {
+        harness.reportLostHolder(of: try #require(tab.persistentSession?.sessionID))
+    }
+    // The trusted one starts again by itself with its command; the other
+    // waits for Resume, which says why.
+    #expect(await harness.fake.wait { harness.configurations.value.count == launches + 1 })
+    #expect(try #require(harness.configurations.value.last).processID == trusted.id.uuidString)
+    #expect(await harness.fake.wait { trusted.isRunning })
+    #expect(trusted.programToResume == nil && trusted.autoResumedAt != nil)
+    #expect(WorkspaceSessionRecord(session: trusted, restoredRecord: nil).autoResumedAt != nil)
+    #expect(!untrusted.isRunning)
+    #expect(untrusted.programToResume == elsewhere)
+    #expect(untrusted.autoResumeDeclined == .noRule)
+    let written = try FileManager.default.contentsOfDirectory(at: files, includingPropertiesForKeys: nil)
+    #expect(try written.map { try Data(contentsOf: $0) } == [Data("nvim\0-S\0\(work.argv[2])\0".utf8)])
+
+    // Ended again before it settled: never by itself twice in a row.
+    #expect(await harness.waitUntilAttached(trusted))
+    _ = try report(trusted, work.argv[2])
+    #expect(await harness.fake.wait { trusted.programResume == work })
+    harness.reportLostHolder(of: try #require(trusted.persistentSession?.sessionID))
+    #expect(await harness.fake.wait { !trusted.isRunning && trusted.autoResumeDeclined == .alreadyTried })
+    #expect(trusted.programToResume == work)
+    #expect(harness.configurations.value.count == launches + 1)
+}
+
+private let aUUID = "015d3962-6f9e-45c3-92bc-c7cef5068215"
+
+@Test func resumeRulesTrustOnlyTheCommandsTheyNameAsTheProgramsOwnLaunchStartedThem() throws {
+    let rules = ProgramResumeRuleSettings().rules(automatic: true, home: "/Users/u")
+    func trust(_ argv: [String], launch: [String]?, parents: [String] = ["zsh"], cwd: String? = nil) -> ProgramResumeTrust {
+        rules.trust(ProgramResume(argv: argv, cwd: cwd, launch: launch, parents: parents))
+    }
+    let claude = ["claude", "--resume", aUUID]
+    // Kept flags come back; dropped ones and a prompt do not.
+    #expect(trust(claude + ["--model", "opus"], launch: ["claude", "--model", "opus", "-c", "fix the bug"])
+        == .trusted(rule: "claude"))
+    #expect(trust(claude + ["--model=opus", "--add-dir", "/a", "/b"], launch: ["claude", "--add-dir", "/a", "/b", "--model=opus"])
+        == .untrusted(.flagsDiffer))
+    #expect(trust(claude + ["--add-dir", "/a", "/b", "--model=opus"], launch: ["claude", "--add-dir", "/a", "/b", "--model=opus"])
+        == .trusted(rule: "claude"))
+    // An npm install runs it under node.
+    #expect(trust(claude, launch: ["node", "/opt/homebrew/bin/claude"]) == .trusted(rule: "claude"))
+    // A flag the rule does not list, as --print, is never resumed.
+    #expect(trust(claude, launch: ["claude", "-p", "hi"]) == .untrusted(.flagNotListed))
+    #expect(trust(claude, launch: ["claude", "--dangerously-skip-permissions=yes"]) == .untrusted(.flagValue))
+    #expect(trust(claude, launch: ["claude", "--model"]) == .untrusted(.flagValue))
+    // A kept flag left out, a dropped one put in, a prompt: not the rule's.
+    #expect(trust(claude, launch: ["claude", "--dangerously-skip-permissions"]) == .untrusted(.flagsDiffer))
+    #expect(trust(claude + ["--continue"], launch: ["claude", "--continue"]) == .untrusted(.flagsDiffer))
+    #expect(trust(claude + ["hi"], launch: ["claude"]) == .untrusted(.flagsDiffer))
+    // The reporter is not the program, or runs under something else.
+    #expect(trust(claude, launch: ["sh", "-c", "claude"]) == .untrusted(.programDiffers))
+    #expect(trust(claude, launch: ["resume-wrap", "claude"]) == .untrusted(.programDiffers))
+    #expect(trust(claude, launch: ["claude"], parents: ["sandbox-exec", "-zsh"]) == .untrusted(.wrapped))
+    #expect(trust(claude, launch: nil) == .untrusted(.launchUnreadable))
+    // The name only, never a path or another id.
+    #expect(trust(["/tmp/x/claude", "--resume", aUUID], launch: ["claude"]) == .untrusted(.noRule))
+    #expect(trust(["claude", "--resume", "not-a-uuid"], launch: ["claude"]) == .untrusted(.noRule))
+    // A rule without flags trusts its command with nothing after it.
+    #expect(trust(["codex", "resume", aUUID], launch: ["codex", "--yolo"]) == .trusted(rule: "codex"))
+    #expect(trust(["codex", "resume", aUUID, "--yolo"], launch: ["codex"]) == .untrusted(.noRule))
+    #expect(trust(["opencode", "--session", "ses_12AB"], launch: ["opencode"]) == .trusted(rule: "opencode"))
+    #expect(trust(["nvim"], launch: ["nvim"]) == .untrusted(.noRule))
+
+    // Turned off: Codex alone, or everything.
+    let noCodex = ProgramResumeRuleSettings(disabledBuiltIns: ["codex"]).rules(automatic: true)
+    #expect(noCodex.trust(ProgramResume(argv: ["codex", "resume", aUUID], launch: ["codex"])) == .untrusted(.noRule))
+    #expect(noCodex.trustsAgent(.claudeCode) && !noCodex.trustsAgent(.codex) && !noCodex.trustsAgent(.pi))
+    let off = ProgramResumeRuleSettings().rules(automatic: false)
+    #expect(off.trust(ProgramResume(argv: claude, launch: ["claude"])) == .untrusted(.off))
+    #expect(!off.trustsAgent(.claudeCode))
+}
+
+@Test func customResumeRulesMatchPathsInsideTheirFolderAndResumeOnlyInTheirFolders() throws {
+    let sessions = try canonicalTemporaryDirectory("cherry-resume-rule")
+    let outside = try canonicalTemporaryDirectory("cherry-resume-outside")
+    defer { [sessions, outside].forEach { try? FileManager.default.removeItem(at: $0) } }
+    let escape = sessions.appendingPathComponent("escape.vim").path
+    try FileManager.default.createSymbolicLink(atPath: escape, withDestinationPath: outside.appendingPathComponent("x.vim").path)
+    let home = sessions.deletingLastPathComponent().path
+    let folder = "~/" + sessions.lastPathComponent
+    let rules = ProgramResumeRuleSettings(custom: [
+        CustomProgramResumeRule(command: "nvim -S|--session <path under \(folder)>"),
+        CustomProgramResumeRule(command: "lazygit", directories: ["~/code"]),
+        CustomProgramResumeRule(command: "htop", enabled: false),
+    ]).rules(automatic: true, home: home)
+    func trust(_ argv: [String], cwd: String? = nil) -> ProgramResumeTrust {
+        rules.trust(ProgramResume(argv: argv, cwd: cwd, launch: [argv[0]]))
+    }
+    #expect(trust(["nvim", "-S", sessions.appendingPathComponent("work.vim").path]) == .trusted(rule: "nvim"))
+    #expect(trust(["nvim", "--session", sessions.appendingPathComponent("a/b.vim").path]) == .trusted(rule: "nvim"))
+    // Not the folder itself, not through .., not through a link out of it.
+    #expect(trust(["nvim", "-S", sessions.path]) == .untrusted(.noRule))
+    #expect(trust(["nvim", "-S", sessions.path + "/../" + outside.lastPathComponent + "/x.vim"]) == .untrusted(.noRule))
+    #expect(trust(["nvim", "-S", outside.appendingPathComponent("x.vim").path]) == .untrusted(.noRule))
+    #expect(trust(["nvim", "-S", escape]) == .untrusted(.noRule))
+    // A folder written through a link (/var is /private/var) holds the
+    // paths its programs report.
+    let linkedFolder = sessions.path.replacingOccurrences(of: "/private/var/", with: "/var/")
+    let linked = ProgramResumeRuleSettings(
+        custom: [CustomProgramResumeRule(command: "nvim -S <path under \(linkedFolder)>")]
+    ).rules(automatic: true)
+    #expect(linked.trust(ProgramResume(argv: ["nvim", "-S", sessions.appendingPathComponent("w.vim").path], launch: ["nvim"]))
+        == .trusted(rule: "nvim"))
+    #expect(trust(["lazygit"], cwd: home + "/code/app") == .trusted(rule: "lazygit"))
+    #expect(trust(["lazygit"], cwd: home + "/code") == .trusted(rule: "lazygit"))
+    #expect(trust(["lazygit"], cwd: home + "/codex") == .untrusted(.dirNotAllowed))
+    #expect(trust(["lazygit"]) == .untrusted(.dirNotAllowed))
+    #expect(trust(["htop"]) == .untrusted(.noRule))
+
+    // What is not a rule says why, and is never in force.
+    for text in ["", "<uuid>", "./run", "-x", "nvim <file>", "nvim a||b", "nvim <path under relative>"] {
+        #expect(CustomProgramResumeRule(command: text).problem != nil, "\(text)")
+        #expect(CustomProgramResumeRule(command: text).rule == nil)
+    }
+    #expect(CustomProgramResumeRule(command: "lazygit", directories: ["code"]).problem != nil)
+    // Settings keep them as JSON.
+    let saved = ProgramResumeRuleSettings(disabledBuiltIns: ["claude"], custom: [CustomProgramResumeRule(command: "lazygit")])
+    #expect(try JSONDecoder().decode(ProgramResumeRuleSettings.self, from: JSONEncoder().encode(saved)) == saved)
+}

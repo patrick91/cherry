@@ -8161,7 +8161,9 @@ private struct SharedSessionBar: View {
 // when the Mac restarted", TerminalSession.systemSessionEnd): it has no
 // session, and Restart starts its program again. An agent whose conversation
 // Cherry knows (TerminalSession.conversationToResume, also after a lost
-// holder) says Resume instead, and starts in that conversation.
+// holder) says Resume instead, and starts in that conversation; so does a tab
+// whose program reported how to resume it (OSC 7577,
+// TerminalSession.programToResume), which runs that command.
 private struct PersistentSessionEndedBar: View {
     @ObservedObject var session: TerminalSession
     /// nil when the tab cannot be closed (the workspace's last tab).
@@ -8180,12 +8182,20 @@ private struct PersistentSessionEndedBar: View {
                     .truncationMode(.tail)
                     .help(message)
 
-                if let conversation = session.conversationToResume {
+                if let resume = session.programToResume {
                     Button("Resume") {
                         session.restart()
                     }
                     .controlSize(.small)
-                    .help("Start \(conversation.cli.executableName) again in this conversation")
+                    .help("Run what \(resume.programName) said brings it back: \(resume.displayCommand)"
+                        + (session.autoResumeDeclined.map { "\n\n" + $0.explanation } ?? ""))
+                } else if let conversation = session.conversationToResume {
+                    Button("Resume") {
+                        session.restart()
+                    }
+                    .controlSize(.small)
+                    .help("Start \(conversation.cli.executableName) again in this conversation"
+                        + (session.autoResumeDeclined.map { "\n\n" + $0.explanation } ?? ""))
                 } else {
                     Button("Restart") {
                         session.restart()

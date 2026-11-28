@@ -157,6 +157,7 @@ private func ratioText(_ ratio: Double) -> String {
         .persistLocalSessions: "On",
         .localSessionsOnQuit: "Ask",
         .closeTabsOnCleanExit: "On",
+        .resumePrograms: "On",
         .defaultEditorID: "Automatic",
     ]
     #expect(Set(texts.keys) == Set(TerminalSettings.Setting.allCases))

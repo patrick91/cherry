@@ -240,6 +240,12 @@ struct SessionBackendPolicy {
     /// it; nil (a test's workspace, `.native`) asks nothing, and Restart
     /// starts a new conversation.
     var agentConversations: AgentConversationLocator?
+    /// The resume rules a tab the system ended runs its program's reported
+    /// command by without asking (`ProgramResumeRules`, Settings › Sessions
+    /// › Resume Programs). Only the app's This Mac windows have them; nil
+    /// (a test's workspace, `.native`, a device's window) resumes nothing
+    /// by itself, and the tab says Resume.
+    var programResumeRules: (@MainActor () -> ProgramResumeRules)?
 
     static let native = SessionBackendPolicy(settings: { .native })
 
@@ -251,7 +257,8 @@ struct SessionBackendPolicy {
         hostReconnects: .shared,
         windowGridWait: .standard,
         agentLaunch: .app,
-        agentConversations: .thisMac
+        agentConversations: .thisMac,
+        programResumeRules: { TerminalSettings.shared.programResumeRules }
     )
 
     /// Whether new local tabs should be persistent sessions (the setting;
@@ -487,6 +494,37 @@ final class TerminalSettings: ObservableObject {
         didSet { save(closeTabsOnCleanExit, for: .closeTabsOnCleanExit) }
     }
 
+    /// A tab the system ended (a restart or log out of the Mac, a lost
+    /// holder) runs the command its program reported (OSC 7577) by itself
+    /// when a resume rule trusts it (`ProgramResumeRules`), and an agent's
+    /// conversation while its CLI's built-in rule is on; else it says
+    /// Resume.
+    @Published var resumePrograms: Bool {
+        didSet { save(resumePrograms, for: .resumePrograms) }
+    }
+
+    /// The built-in resume rules turned off and the user's own
+    /// (`ProgramResumeRuleSettings`), saved as JSON at
+    /// `resumeRulesKey`. Not a `Setting`: it has no row of its own to
+    /// reset.
+    @Published var resumeRules: ProgramResumeRuleSettings {
+        didSet {
+            guard resumeRules != oldValue else { return }
+            if resumeRules == ProgramResumeRuleSettings() {
+                defaults.removeObject(forKey: Self.resumeRulesKey)
+            } else if let data = try? JSONEncoder().encode(resumeRules) {
+                defaults.set(String(decoding: data, as: UTF8.self), forKey: Self.resumeRulesKey)
+            }
+        }
+    }
+
+    static let resumeRulesKey = "sessions.resume.rules"
+
+    /// The resume rules in force: none while `resumePrograms` is off.
+    var programResumeRules: ProgramResumeRules {
+        resumeRules.rules(automatic: resumePrograms)
+    }
+
     /// When Cherry opens, say once which sessions of closed windows or tabs
     /// are still at work in the background, other than those the user kept
     /// running on purpose (`BackgroundSessionsNotice`).
@@ -568,6 +606,10 @@ final class TerminalSettings: ObservableObject {
         localSessionsOnQuit = (stored(.localSessionsOnQuit) as? String)
             .flatMap(LocalSessionsOnQuit.init(rawValue:)) ?? Defaults.sessions.localSessionsOnQuit
         closeTabsOnCleanExit = stored(.closeTabsOnCleanExit) as? Bool ?? Defaults.sessions.closeTabsOnCleanExit
+        resumePrograms = stored(.resumePrograms) as? Bool ?? Defaults.resumePrograms
+        resumeRules = (defaults.string(forKey: Self.resumeRulesKey)).flatMap {
+            try? JSONDecoder().decode(ProgramResumeRuleSettings.self, from: Data($0.utf8))
+        } ?? ProgramResumeRuleSettings()
         noticeBackgroundSessionsAtLaunch = stored(.noticeBackgroundSessionsAtLaunch) as? Bool
             ?? Defaults.noticeBackgroundSessionsAtLaunch
         notifyWhenBackgroundProgramNeedsInput = stored(.notifyWhenBackgroundProgramNeedsInput) as? Bool
@@ -1080,6 +1122,7 @@ final class TerminalSettings: ObservableObject {
         static let fontSize = 14.0
         static let cursorBlink = true
         static let quickViewFiles = true
+        static let resumePrograms = true
         static let minimumContrast = 1.15
         static let sidebarBackgroundDepth = 0.08
         static let sidebarTerminalPathDisplayMode = SidebarTerminalPathDisplayMode.repoFocused
@@ -1140,6 +1183,7 @@ extension TerminalSettings {
         case persistLocalSessions = "sessions.persistLocal"
         case localSessionsOnQuit = "sessions.onQuit"
         case closeTabsOnCleanExit = "sessions.closeTabOnExit"
+        case resumePrograms = "sessions.resume.automatic"
         case defaultEditorID = "editor.default"
 
         /// Its row's title, as a page's Reset… lists it.
@@ -1164,6 +1208,7 @@ extension TerminalSettings {
             case .persistLocalSessions: "Run local terminals as persistent sessions"
             case .localSessionsOnQuit: "When quitting or closing a window"
             case .closeTabsOnCleanExit: "Close a tab when its shell exits"
+            case .resumePrograms: "Resume programs after a restart"
             case .defaultEditorID: "Default editor"
             }
         }
@@ -1179,7 +1224,7 @@ extension TerminalSettings {
             case .sidebarTerminalPathDisplayMode, .projectColorDisplayMode, .sidebarBackgroundDepth,
                  .peekSidebarOnCommandHold, .quickViewFiles, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
                  .noticeBackgroundSessionsAtLaunch, .terminalBell, .workerNotifications, .persistLocalSessions,
-                 .localSessionsOnQuit, .closeTabsOnCleanExit, .defaultEditorID:
+                 .localSessionsOnQuit, .closeTabsOnCleanExit, .resumePrograms, .defaultEditorID:
                 false
             }
         }
@@ -1201,7 +1246,9 @@ extension TerminalSettings {
         ]
         /// The Sessions page's settings, for their badges: it has no page
         /// reset.
-        static let sessionsPage: [Setting] = [.persistLocalSessions, .localSessionsOnQuit, .closeTabsOnCleanExit]
+        static let sessionsPage: [Setting] = [
+            .persistLocalSessions, .localSessionsOnQuit, .closeTabsOnCleanExit, .resumePrograms,
+        ]
 
         /// Whether `object`, as the defaults or a launch argument hold it,
         /// reads as one of this setting's values (`init` reads it so): a
@@ -1212,7 +1259,7 @@ extension TerminalSettings {
             case .fontSize, .minimumContrast, .sidebarBackgroundDepth:
                 object is Double
             case .cursorBlink, .quickViewFiles, .peekSidebarOnCommandHold, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
-                 .noticeBackgroundSessionsAtLaunch, .persistLocalSessions, .closeTabsOnCleanExit:
+                 .noticeBackgroundSessionsAtLaunch, .persistLocalSessions, .closeTabsOnCleanExit, .resumePrograms:
                 object is Bool
             case .lightTerminalThemeName, .darkTerminalThemeName, .defaultEditorID:
                 object is String
@@ -1278,6 +1325,7 @@ extension TerminalSettings {
         case .persistLocalSessions: persistLocalSessions == Defaults.sessions.persistLocalSessions
         case .localSessionsOnQuit: localSessionsOnQuit == Defaults.sessions.localSessionsOnQuit
         case .closeTabsOnCleanExit: closeTabsOnCleanExit == Defaults.sessions.closeTabsOnCleanExit
+        case .resumePrograms: resumePrograms == Defaults.resumePrograms
         case .defaultEditorID: defaultEditorID == Defaults.defaultEditorID
         }
     }
@@ -1349,6 +1397,7 @@ extension TerminalSettings {
         case .persistLocalSessions: assign(\.persistLocalSessions, Defaults.sessions.persistLocalSessions)
         case .localSessionsOnQuit: assign(\.localSessionsOnQuit, Defaults.sessions.localSessionsOnQuit)
         case .closeTabsOnCleanExit: assign(\.closeTabsOnCleanExit, Defaults.sessions.closeTabsOnCleanExit)
+        case .resumePrograms: assign(\.resumePrograms, Defaults.resumePrograms)
         case .defaultEditorID: assign(\.defaultEditorID, Defaults.defaultEditorID)
         }
     }
@@ -1403,6 +1452,7 @@ extension TerminalSettings {
         case .localSessionsOnQuit: (localSessionsOnQuit.label, Defaults.sessions.localSessionsOnQuit.label)
         case .closeTabsOnCleanExit:
             (SettingSource.onOff(closeTabsOnCleanExit), SettingSource.onOff(Defaults.sessions.closeTabsOnCleanExit))
+        case .resumePrograms: (SettingSource.onOff(resumePrograms), SettingSource.onOff(Defaults.resumePrograms))
         case .defaultEditorID: (Self.editorText(defaultEditorID), Self.editorText(Defaults.defaultEditorID))
         }
     }

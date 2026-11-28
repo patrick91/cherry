@@ -105,6 +105,23 @@ struct ShellIntegrationBootstrap: Equatable, Sendable {
             else
               unset ZDOTDIR
             fi
+
+            # A program the tab resumes (OSC 7577): run as this shell's
+            # foreground job at its first prompt, once, from a file `cherry`
+            # reads and removes, so that no argument is ever shell text.
+            if [[ -n "${CHERRY_RESUME_FILE-}" ]]; then
+              typeset -g _cherry_resume_file="$CHERRY_RESUME_FILE"
+              unset CHERRY_RESUME_FILE
+              _cherry_resume_once() {
+                add-zsh-hook -d precmd _cherry_resume_once
+                local file="$_cherry_resume_file"
+                unset _cherry_resume_file
+                unfunction _cherry_resume_once
+                command "${CHERRY_CLI:-cherry}" host resume "$file"
+              }
+              autoload -Uz add-zsh-hook
+              add-zsh-hook precmd _cherry_resume_once
+            fi
             """
         ),
         (

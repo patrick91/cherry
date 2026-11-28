@@ -1848,6 +1848,9 @@ impl Holder {
             flushed = link.writer.flush(link.stream.as_raw_fd());
         }
         if !flushed {
+            // The daemon may have said why before it hung up (a refusal
+            // for good, which stops the redials): take what it sent first.
+            self.pump_link();
             self.disconnect();
             return;
         }

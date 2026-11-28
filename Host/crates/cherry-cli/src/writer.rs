@@ -403,6 +403,19 @@ mod tests {
         })
     }
 
+    /// Fill the pipe's buffer, so the terminal takes nothing more until it
+    /// is read.
+    fn fill_buffer(write: &OwnedFd) {
+        let chunk = [b'x'; 4096];
+        loop {
+            let n = unsafe { libc::write(write.as_raw_fd(), chunk.as_ptr().cast(), chunk.len()) };
+            if n < 0 {
+                assert_eq!(io::Error::last_os_error().kind(), io::ErrorKind::WouldBlock);
+                return;
+            }
+        }
+    }
+
     /// Queue all of `bytes`, waiting for room as the attachment does.
     fn push_all(writer: &Writer, mut bytes: &[u8]) {
         while !bytes.is_empty() {
@@ -543,7 +556,17 @@ mod tests {
         assert!(writer.drained());
         assert!(!writer.arm_drained());
         // Queued behind a terminal that takes nothing: the thread holds
-        // one batch and the rest waits.
+        // one batch and the rest waits. The terminal's buffer is full
+        // first, and the thread took its batch before the rest is queued:
+        // otherwise it may take the whole queue as its one batch, which
+        // it never finishes, and nothing waits.
+        fill_buffer(&write);
+        writer.push(&vec![b'x'; 64 * 1024]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !writer.drained() {
+            assert!(Instant::now() < deadline, "the thread took no batch");
+            thread::sleep(Duration::from_millis(2));
+        }
         fill(&writer);
         assert!(!writer.drained());
         assert!(writer.arm_drained());

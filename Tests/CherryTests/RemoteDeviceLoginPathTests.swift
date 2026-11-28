@@ -600,7 +600,12 @@ private let bunPath = "/Users/me/.bun/bin:/Users/me/.local/bin:/usr/bin:/bin"
     await harness.store.refreshLoginEnvironment(of: device.id, force: true)?.value
     #expect(harness.store.loginEnvironmentProblem(of: device.id) == nil)
     agent.restart()
-    #expect(await harness.fake.wait { agent.isRunning && environment(harness.fake.requests("create").last)["CHERRY_LOGIN_PATH"] == bunPath })
+    // Its new session bound (the Create answered), not only asked for: the
+    // tab learns the launch's problem as it binds.
+    #expect(await harness.fake.wait {
+        agent.isRunning && agent.persistentSession.map { $0.sessionID != agentSession } == true
+            && environment(harness.fake.requests("create").last)["CHERRY_LOGIN_PATH"] == bunPath
+    })
     #expect(agent.persistentLoginPathProblem == nil)
     // A failure afterwards keeps the last one read.
     harness.capture = { .failed("ssh: connect to host studio port 22: Connection timed out") }

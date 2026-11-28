@@ -11,6 +11,7 @@ mod ports;
 mod processes;
 mod project_info;
 mod report;
+mod resume;
 mod screen;
 mod session;
 mod signals;

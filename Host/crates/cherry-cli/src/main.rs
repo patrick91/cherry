@@ -7,6 +7,7 @@ mod guard;
 mod handover;
 mod input;
 mod passthrough;
+mod resume;
 mod route;
 mod settle;
 mod status;
@@ -224,6 +225,12 @@ enum Action {
     /// sends, as this cherry, and refuses anything else.
     #[command(hide = true)]
     MobileGateway,
+    /// Run the command a program reported to resume it (OSC 7577) from the
+    /// file the Cherry app wrote: its arguments, each ended by NUL. Removes
+    /// the file, then becomes the program, found on this shell's PATH (no
+    /// alias, function or builtin), with each argument as it is.
+    #[command(hide = true)]
+    Resume { file: std::path::PathBuf },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -243,7 +250,8 @@ impl Action {
             | Action::Status { .. }
             | Action::Doctor
             | Action::Transcript { .. }
-            | Action::MobileGateway => Kind::Query,
+            | Action::MobileGateway
+            | Action::Resume { .. } => Kind::Query,
             Action::Attach { .. } => Kind::Attach,
             Action::Control { .. } => Kind::Control,
             Action::Shutdown
@@ -391,6 +399,9 @@ fn run(cli: Cli, status: &mut StatusFile) -> Result<u32> {
 }
 
 fn execute(cli: Cli, slot: &mut Option<Transport>, status: &mut StatusFile) -> Result<u32> {
+    if let Action::Resume { file } = &cli.command {
+        return resume::run(file);
+    }
     if let Action::Start = cli.command {
         if cli.host.is_some() {
             bail!("start is local only; list, new, attach and control start the remote host when needed");
@@ -484,7 +495,9 @@ fn execute(cli: Cli, slot: &mut Option<Transport>, status: &mut StatusFile) -> R
     let transport = slot.as_mut().expect("connected");
 
     match cli.command {
-        Action::Start | Action::Doctor | Action::MobileGateway => unreachable!(),
+        Action::Start | Action::Doctor | Action::MobileGateway | Action::Resume { .. } => {
+            unreachable!()
+        }
         Action::Status { json } => diagnose::status(
             transport,
             &diagnose::Greeting {

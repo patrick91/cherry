@@ -954,6 +954,65 @@ exit 0"#,
 }
 
 #[test]
+fn program_resume_reports_signed_with_the_sessions_token_become_its_record() {
+    let host = Host::new();
+    let mut control = Control::subscribe(&host);
+    let dir = host.dir();
+    let (child, clear) = (dir.join("child"), dir.join("clear"));
+    // The spec's wrapper, as a program would send it: the mac is the
+    // SHA-256 of the body, `:` and the token the session was given.
+    let session = host.create(shell(&format!(
+        r#"stty -echo
+b64() {{ printf '%s' "$1" | base64 | tr -d '\n'; }}
+report() {{
+  body=$(printf 'pid=%s:time=%s:%s' "$1" "$(date +%s)" "$2")
+  mac=$(printf '%s:%s' "$body" "$3" | {{ sha256sum 2>/dev/null || shasum -a 256; }} | cut -c1-64)
+  printf '\033]7577;%s:mac=%s\033\\' "$body" "$mac"
+}}
+[ ${{#OSC7577_TOKEN}} -ge 22 ] || exit 3
+# Text without the token (a file shown, a remote host) makes nothing.
+report $$ "argv=$(b64 evil)" not-the-session-token-at-all
+report $$ "argv=$(b64 nvim),$(b64 -S),$(b64 '$(reboot); x'):cwd=$(b64 /tmp)" "$OSC7577_TOKEN"
+while [ ! -e '{child}' ]; do sleep 0.02; done
+# A child's record does not replace its ancestor's, and goes with it.
+sh -c 'report() {{ body=$(printf "pid=%s:time=%s:%s" "$1" "$(date +%s)" "$2"); mac=$(printf "%s:%s" "$body" "$OSC7577_TOKEN" | {{ sha256sum 2>/dev/null || shasum -a 256; }} | cut -c1-64); printf "\033]7577;%s:mac=%s\033\\\\" "$body" "$mac"; }}; report $$ argv=Y2hpbGQ=; sleep 0.2'
+while [ ! -e '{clear}' ]; do sleep 0.02; done
+report $$ clear=1 "$OSC7577_TOKEN"
+exec sleep 60"#,
+        child = child.display(),
+        clear = clear.display(),
+    )));
+    let id = session.id.clone();
+    let hear =
+        |control: &mut Control, what: &str, check: &dyn Fn(Option<&ProgramResume>) -> bool| {
+            control.events_until(what, |event| {
+                matches!(event, SessionEvent::Changed { session } if session.id == id
+                && check(session.program_resume.as_ref()))
+            });
+        };
+    hear(&mut control, "the record", &|resume| resume.is_some());
+    let resume = host.session(&id).program_resume.unwrap();
+    assert_eq!(resume.argv, ["nvim", "-S", "$(reboot); x"]);
+    assert_eq!(resume.cwd.as_deref(), Some("/tmp"));
+    assert!(resume.cwd_reported);
+    // The session's program reported for itself: how it was started (a
+    // shell), with nothing above it.
+    let launch = resume.launch.expect("its arguments");
+    assert!(launch[0].ends_with("sh"), "{launch:?}");
+    assert!(resume.parents.is_empty(), "{:?}", resume.parents);
+    // Nothing of it reaches a renderer.
+    let (text, ..) = screen_when(&host, &id, true, |_| true);
+    assert!(!text.contains("7577"), "{text}");
+    touch(&child);
+    // Give the child's report and its exit time to land, then more than
+    // the grace its record outlives it by.
+    thread::sleep(Duration::from_millis(3500));
+    assert_eq!(host.session(&id).program_resume.unwrap().argv[0], "nvim");
+    touch(&clear);
+    hear(&mut control, "the clear", &|resume| resume.is_none());
+}
+
+#[test]
 fn clearing_history_leaves_the_screen_and_no_history_for_reads_and_reattaches() {
     let host = Host::new();
     let dir = host.dir();

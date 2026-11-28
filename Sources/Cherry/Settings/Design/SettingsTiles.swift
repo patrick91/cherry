@@ -7,8 +7,10 @@ struct SettingsTileStyle: Equatable, Sendable {
     enum Glyph: Equatable, Sendable {
         /// An SF Symbol: "sidebar.left", "folder.fill".
         case symbol(String)
-        /// Up to two letters: an agent's "Cl".
+        /// Up to two letters: a custom agent's "Re".
         case letters(String)
+        /// An agent's logo (`AgentLogos/<name>.svg`), as a template.
+        case logo(String)
         /// Cherry's brandmark (the menu bar item's glyph), white.
         case brandmark
     }
@@ -29,9 +31,14 @@ struct SettingsTileStyle: Equatable, Sendable {
     /// the Updates page.
     static let cherry = SettingsTileStyle(.brandmark, background: SettingsDesign.TileColors.cherry)
 
-    /// An agent's: its letters ("Cl") on the agents' gray.
-    static func agent(letters: String) -> SettingsTileStyle {
-        SettingsTileStyle(.letters(letters), background: SettingsDesign.TileColors.agent)
+    /// An agent's: its CLI's logo in that CLI's colors (Claude's orange,
+    /// Codex's white), else its letters ("Re") on the agents' gray.
+    static func agent(_ glyph: Glyph, brand: AgentToolBrand? = nil) -> SettingsTileStyle {
+        guard let brand else {
+            return SettingsTileStyle(glyph, background: SettingsDesign.TileColors.agent)
+        }
+        let colors = SettingsDesign.TileColors.agent(brand)
+        return SettingsTileStyle(glyph, background: colors.background, foreground: colors.foreground)
     }
 
     /// A project's: a folder on its color, gray without one.
@@ -111,13 +118,12 @@ struct SettingsTile: View {
 
     /// An agent's tile, dimmed while it is off, as the sidebar's: Agents &
     /// MCP's list and the agent's page header.
-    static func agent(letters: String, isOff: Bool, size: Size) -> SettingsTile {
+    static func agent(_ style: SettingsTileStyle, isOff: Bool, size: Size) -> SettingsTile {
         let opacity = isOff ? SettingsSidebarItems.offOpacity : 1
-        let style = SettingsTileStyle.agent(letters: letters)
         return SettingsTile(
             style.glyph,
             color: SettingsDesign.Colors.hex(style.background).opacity(opacity),
-            glyphColor: Color.white.opacity(opacity),
+            glyphColor: SettingsDesign.Colors.hex(style.foreground).opacity(opacity),
             size: size
         )
     }
@@ -163,6 +169,15 @@ struct SettingsTile: View {
                 .tracking(-0.2)
                 .foregroundStyle(glyphColor)
                 .lineLimit(1)
+        case .logo(let name):
+            if let image = AgentLogoLoader.image(named: name) {
+                Image(nsImage: image)
+                    .resizable()
+                    .renderingMode(.template)
+                    .scaledToFit()
+                    .frame(width: size.glyph * 0.8, height: size.glyph * 0.8)
+                    .foregroundStyle(glyphColor)
+            }
         case .brandmark:
             Image(nsImage: MenuBarStatusLabel.icon(for: .none, dark: true, shimmerFrame: 0))
                 .resizable()

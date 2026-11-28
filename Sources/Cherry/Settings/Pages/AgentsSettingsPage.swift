@@ -92,7 +92,7 @@ struct AgentsSettingsPage: View, SettingsPageContent {
                             row.name,
                             subtitle: row.commandLine,
                             monospacedSubtitle: true,
-                            tile: .agent(letters: row.letters, isOff: row.isOff, size: .medium)
+                            tile: .agent(row.tile, isOff: row.isOff, size: .medium)
                         ) {
                             AgentTags(tags: row.tags)
                         }
@@ -225,8 +225,8 @@ extension AgentsSettingsPage {
     struct ListRow: Identifiable, Equatable {
         var agentID: String
         var name: String
-        /// Its tile's letters ("Cl").
-        var letters: String
+        /// Its tile: logo and colors, or letters.
+        var tile: SettingsTileStyle
         /// Its command line; nil when it has none.
         var commandLine: String?
         var tags: [Tag]
@@ -272,7 +272,7 @@ extension AgentsSettingsPage {
             ListRow(
                 agentID: agent.id,
                 name: agent.name,
-                letters: SettingsSidebarItems.letters(for: agent),
+                tile: SettingsSidebarItems.tile(for: agent),
                 commandLine: agent.commandLine.isEmpty ? nil : agent.commandLine,
                 tags: tags(for: agent),
                 isOff: !agent.enabled

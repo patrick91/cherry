@@ -64,7 +64,7 @@ private func agentSettings(_ agents: [AgentToolDefinition]) throws -> AgentSetti
     #expect(AgentSettingsPage.header(for: AgentToolDefinition(name: "Empty", command: "")).subtitle == nil)
 
     let tile = AgentSettingsPage.tile(for: claude)
-    #expect(tile.glyph == .letters("Cl"))
+    #expect(tile.glyph == .logo("claude"))
     #expect(tile.size == .extraLarge)
     #expect(AgentSettingsPage.tile(for: custom).glyph == .letters("Re"))
 

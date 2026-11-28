@@ -369,7 +369,7 @@ extension AgentSettingsPage {
         var dot: SettingsStatusDot.Tone
     }
 
-    /// The agent's CLI, as its tile letters say it.
+    /// The agent's CLI, as its tile shows it.
     static func brand(of agent: AgentToolDefinition) -> AgentToolBrand? {
         AgentToolBrand.detect(name: agent.name, commandLine: agent.commandLine)
     }
@@ -388,9 +388,9 @@ extension AgentSettingsPage {
         return Header(subtitle: agent.commandLine.isEmpty ? nil : agent.commandLine, isMonospaced: true)
     }
 
-    /// Its letter tile, dimmed while it is off (as the sidebar's).
+    /// Its tile, dimmed while it is off (as the sidebar's).
     static func tile(for agent: AgentToolDefinition) -> SettingsTile {
-        .agent(letters: SettingsSidebarItems.letters(for: agent), isOff: !agent.enabled, size: .extraLarge)
+        .agent(SettingsSidebarItems.tile(for: agent), isOff: !agent.enabled, size: .extraLarge)
     }
 
     static func argumentsHelp(for agent: AgentToolDefinition) -> String {

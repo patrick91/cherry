@@ -168,8 +168,9 @@ struct OmniItem: Equatable, Identifiable {
     var kind: OmniKind
     var title: String
     /// The one muted detail (a project's path when another project of its
-    /// Mac has its name, a tab's place): under the title for projects,
-    /// Macs, tabs and sessions (`showsDetailBelowTitle`), else on the right.
+    /// Mac has its name, a tab's place): right after the title for
+    /// projects, Macs, tabs and sessions (`showsDetailBesideTitle`), else on
+    /// the right.
     var detail = ""
     /// A command's key equivalent ("⌘T"), on the right.
     var shortcut = ""
@@ -226,9 +227,9 @@ struct OmniItem: Equatable, Identifiable {
         }
     }
 
-    /// Projects, Macs, tabs and sessions show their detail and Mac on a
-    /// second line under the title.
-    var showsDetailBelowTitle: Bool {
+    /// Projects, Macs, tabs and sessions show their detail and Mac right
+    /// after the title, on its line.
+    var showsDetailBesideTitle: Bool {
         guard !detail.isEmpty || !machineName.isEmpty else { return false }
         return [.project, .mac, .tab, .session].contains(kind)
     }

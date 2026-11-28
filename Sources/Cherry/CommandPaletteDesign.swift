@@ -29,7 +29,7 @@ enum CommandPaletteDesign {
         // List
         case listInset, listBottomPadding, maximumListHeight, headerHeight, headerFontSize
         // Rows
-        case rowHeight, twoLineExtraHeight, rowPadding, rowCornerRadius, selectionOpacity
+        case rowHeight, rowPadding, rowCornerRadius, selectionOpacity
         case iconSize, iconColumnWidth, iconSpacing, titleFontSize, detailFontSize, shortcutFontSize
         // Footer
         case footerHeight, footerPadding, footerFontSize, keyCapFontSize
@@ -54,7 +54,7 @@ enum CommandPaletteDesign {
             case .cornerRadius, .panelWidth, .scrimOpacity, .topOffset: "Panel"
             case .searchHeight, .searchPadding, .searchFontSize, .searchIconSize: "Search"
             case .listInset, .listBottomPadding, .maximumListHeight, .headerHeight, .headerFontSize: "List"
-            case .rowHeight, .twoLineExtraHeight, .rowPadding, .rowCornerRadius, .selectionOpacity,
+            case .rowHeight, .rowPadding, .rowCornerRadius, .selectionOpacity,
                  .iconSize, .iconColumnWidth, .iconSpacing, .titleFontSize, .detailFontSize, .shortcutFontSize: "Rows"
             case .footerHeight, .footerPadding, .footerFontSize, .keyCapFontSize: "Footer"
             case .actionRowHeight, .actionListWidth: "Actions"
@@ -77,7 +77,6 @@ enum CommandPaletteDesign {
             case .headerHeight: "Header Height"
             case .headerFontSize: "Header Font"
             case .rowHeight: "Row Height"
-            case .twoLineExtraHeight: "Two-Line Extra"
             case .rowPadding: "Side Padding"
             case .rowCornerRadius: "Corner Radius"
             case .selectionOpacity: "Selection"
@@ -100,25 +99,24 @@ enum CommandPaletteDesign {
             switch self {
             case .cornerRadius: 24
             case .panelWidth: 564
-            case .scrimOpacity: 0.35
+            case .scrimOpacity: 0.36
             case .topOffset: 86
-            case .searchHeight: 44
-            case .searchPadding: 16
+            case .searchHeight: 50
+            case .searchPadding: 13
             case .searchFontSize: 15
             case .searchIconSize: 13
-            case .listInset: 6
+            case .listInset: 4
             case .listBottomPadding: 6
             case .maximumListHeight: 400
             case .headerHeight: 22
             case .headerFontSize: 11
             case .rowHeight: 35
-            case .twoLineExtraHeight: 10
             case .rowPadding: 10
             case .rowCornerRadius: 8
-            case .selectionOpacity: 0.1
-            case .iconSize: 12
-            case .iconColumnWidth: 16
-            case .iconSpacing: 9
+            case .selectionOpacity: 0.12
+            case .iconSize: 14
+            case .iconColumnWidth: 18
+            case .iconSpacing: 6
             case .titleFontSize: 13
             case .detailFontSize: 11
             case .shortcutFontSize: 12
@@ -146,7 +144,6 @@ enum CommandPaletteDesign {
             case .headerHeight: 16...32
             case .headerFontSize, .detailFontSize, .shortcutFontSize, .footerFontSize, .keyCapFontSize: 9...15
             case .rowHeight, .actionRowHeight: 22...48
-            case .twoLineExtraHeight: 0...20
             case .rowCornerRadius: 0...16
             case .iconColumnWidth: 12...28
             case .iconSpacing: 4...16

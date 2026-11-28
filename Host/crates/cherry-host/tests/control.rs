@@ -955,6 +955,12 @@ exit 0"#,
 
 #[test]
 fn program_resume_reports_signed_with_the_sessions_token_become_its_record() {
+    // A holder running as root gives its sessions no token and takes no
+    // reports (CI's Linux containers run the tests as root).
+    if unsafe { libc::getuid() } == 0 {
+        eprintln!("skipped: as root, sessions get no OSC7577_TOKEN");
+        return;
+    }
     let host = Host::new();
     let mut control = Control::subscribe(&host);
     let dir = host.dir();

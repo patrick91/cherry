@@ -142,6 +142,7 @@ private func ratioText(_ ratio: Double) -> String {
         .sidebarTerminalPathDisplayMode: "Repo focused",
         .projectColorDisplayMode: "Accent",
         .sidebarBackgroundDepth: "8 %",
+        .peekSidebarOnCommandHold: "On",
         .lightTerminalThemeName: "Alabaster",
         .darkTerminalThemeName: "Afterglow",
         .minimumContrast: ratioText(1.15),
@@ -202,6 +203,7 @@ private func ratioText(_ ratio: Double) -> String {
     ])
     #expect(Setting.interfacePage.map(\.title) == [
         "Color scheme", "Paths in the sidebar", "Project colors", "Sidebar contrast",
+        "Show a hidden sidebar while ⌘ is held",
     ])
     #expect(Setting.notificationsPage.map(\.title) == [
         "Notify me when a background program needs me",

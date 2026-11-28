@@ -1987,6 +1987,11 @@ final class ProjectWindowChromeState: ObservableObject {
     /// ⌘ is held (the sidebar's shortcut hints). Set it with
     /// `noteCommandKey(pressed:)`.
     @Published private(set) var isCommandKeyPressed = false
+    /// ⌘ was held alone long enough that a hidden sidebar shows, floating,
+    /// until it is released (`AppShortcutMonitor`'s sidebar peek; Settings ›
+    /// Interface, `peekSidebarOnCommandHold`). Set it with
+    /// `setSidebarPeeking(_:)`.
+    @Published private(set) var isSidebarPeeking = false
     @Published var selectedTodoID: UUID?
     @Published var isTodoPanePresented = false
     @Published var selectedTodoTagFilterIDs: Set<String> = []
@@ -2100,6 +2105,13 @@ final class ProjectWindowChromeState: ObservableObject {
     func noteCommandKey(pressed: Bool) {
         guard isCommandKeyPressed != pressed else { return }
         isCommandKeyPressed = pressed
+    }
+
+    /// Starts or ends the sidebar peek, publishing only a change, as
+    /// `noteCommandKey(pressed:)`.
+    func setSidebarPeeking(_ peeking: Bool) {
+        guard isSidebarPeeking != peeking else { return }
+        isSidebarPeeking = peeking
     }
 
     /// ⌘P: opens the Omni bar at its root, or closes it.

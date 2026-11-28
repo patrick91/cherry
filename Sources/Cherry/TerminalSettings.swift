@@ -440,6 +440,13 @@ final class TerminalSettings: ObservableObject {
         didSet { save(sidebarBackgroundDepth, for: .sidebarBackgroundDepth) }
     }
 
+    /// Holding ⌘ alone in a window whose sidebar is hidden shows the
+    /// floating sidebar, with its ⌘1…9 hints, until ⌘ is released
+    /// (`AppShortcutMonitor`'s sidebar peek).
+    @Published var peekSidebarOnCommandHold: Bool {
+        didSet { save(peekSidebarOnCommandHold, for: .peekSidebarOnCommandHold) }
+    }
+
     @Published var sidebarTerminalPathDisplayMode: SidebarTerminalPathDisplayMode {
         didSet { save(sidebarTerminalPathDisplayMode.rawValue, for: .sidebarTerminalPathDisplayMode) }
     }
@@ -548,6 +555,7 @@ final class TerminalSettings: ObservableObject {
         sidebarBackgroundDepth = stored(.sidebarBackgroundDepth) as? Double ?? Defaults.sidebarBackgroundDepth
         sidebarTerminalPathDisplayMode = (stored(.sidebarTerminalPathDisplayMode) as? String)
             .flatMap(SidebarTerminalPathDisplayMode.init(rawValue:)) ?? Defaults.sidebarTerminalPathDisplayMode
+        peekSidebarOnCommandHold = stored(.peekSidebarOnCommandHold) as? Bool ?? Defaults.peekSidebarOnCommandHold
         projectColorDisplayMode = (stored(.projectColorDisplayMode) as? String)
             .flatMap(ProjectColorDisplayMode.init(rawValue:)) ?? Defaults.projectColorDisplayMode
         appearance = (stored(.appearance) as? String)
@@ -1075,6 +1083,7 @@ final class TerminalSettings: ObservableObject {
         static let minimumContrast = 1.15
         static let sidebarBackgroundDepth = 0.08
         static let sidebarTerminalPathDisplayMode = SidebarTerminalPathDisplayMode.repoFocused
+        static let peekSidebarOnCommandHold = true
         static let projectColorDisplayMode = ProjectColorDisplayMode.accent
         static let appearance = CherryAppearancePreference.system
         static let lightTerminalThemeName = "Alabaster"
@@ -1116,6 +1125,7 @@ extension TerminalSettings {
         case sidebarTerminalPathDisplayMode = "sidebar.terminalPathDisplayMode"
         case projectColorDisplayMode = "sidebar.projectColorDisplayMode"
         case sidebarBackgroundDepth = "sidebar.backgroundDepth"
+        case peekSidebarOnCommandHold = "sidebar.peekOnCommandHold"
         case lightTerminalThemeName = "terminal.theme.light"
         case darkTerminalThemeName = "terminal.theme.dark"
         case minimumContrast = "terminal.minimumContrast"
@@ -1139,6 +1149,7 @@ extension TerminalSettings {
             case .sidebarTerminalPathDisplayMode: "Paths in the sidebar"
             case .projectColorDisplayMode: "Project colors"
             case .sidebarBackgroundDepth: "Sidebar contrast"
+            case .peekSidebarOnCommandHold: "Show a hidden sidebar while ⌘ is held"
             case .lightTerminalThemeName: "Light Mode theme"
             case .darkTerminalThemeName: "Dark Mode theme"
             case .minimumContrast: "Minimum contrast"
@@ -1165,8 +1176,8 @@ extension TerminalSettings {
             case .appearance, .lightTerminalThemeName, .darkTerminalThemeName, .minimumContrast, .fontSize,
                  .cursorBlink:
                 true
-            case .sidebarTerminalPathDisplayMode, .projectColorDisplayMode, .sidebarBackgroundDepth, .quickViewFiles,
-                 .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
+            case .sidebarTerminalPathDisplayMode, .projectColorDisplayMode, .sidebarBackgroundDepth,
+                 .peekSidebarOnCommandHold, .quickViewFiles, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
                  .noticeBackgroundSessionsAtLaunch, .terminalBell, .workerNotifications, .persistLocalSessions,
                  .localSessionsOnQuit, .closeTabsOnCleanExit, .defaultEditorID:
                 false
@@ -1176,6 +1187,7 @@ extension TerminalSettings {
         /// What Reset Interface… resets, in the page's order.
         static let interfacePage: [Setting] = [
             .appearance, .sidebarTerminalPathDisplayMode, .projectColorDisplayMode, .sidebarBackgroundDepth,
+            .peekSidebarOnCommandHold,
         ]
         /// What Reset Themes… resets.
         static let themesPage: [Setting] = [.lightTerminalThemeName, .darkTerminalThemeName, .minimumContrast]
@@ -1199,7 +1211,7 @@ extension TerminalSettings {
             switch self {
             case .fontSize, .minimumContrast, .sidebarBackgroundDepth:
                 object is Double
-            case .cursorBlink, .quickViewFiles, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
+            case .cursorBlink, .quickViewFiles, .peekSidebarOnCommandHold, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
                  .noticeBackgroundSessionsAtLaunch, .persistLocalSessions, .closeTabsOnCleanExit:
                 object is Bool
             case .lightTerminalThemeName, .darkTerminalThemeName, .defaultEditorID:
@@ -1248,6 +1260,7 @@ extension TerminalSettings {
         case .sidebarTerminalPathDisplayMode: sidebarTerminalPathDisplayMode == Defaults.sidebarTerminalPathDisplayMode
         case .projectColorDisplayMode: projectColorDisplayMode == Defaults.projectColorDisplayMode
         case .sidebarBackgroundDepth: abs(sidebarBackgroundDepth - Defaults.sidebarBackgroundDepth) < 0.005
+        case .peekSidebarOnCommandHold: peekSidebarOnCommandHold == Defaults.peekSidebarOnCommandHold
         case .lightTerminalThemeName: lightTerminalThemeName == Defaults.lightTerminalThemeName
         case .darkTerminalThemeName: darkTerminalThemeName == Defaults.darkTerminalThemeName
         case .minimumContrast: abs(minimumContrast - Defaults.minimumContrast) < 0.025
@@ -1318,6 +1331,7 @@ extension TerminalSettings {
             assign(\.sidebarTerminalPathDisplayMode, Defaults.sidebarTerminalPathDisplayMode)
         case .projectColorDisplayMode: assign(\.projectColorDisplayMode, Defaults.projectColorDisplayMode)
         case .sidebarBackgroundDepth: assign(\.sidebarBackgroundDepth, Defaults.sidebarBackgroundDepth)
+        case .peekSidebarOnCommandHold: assign(\.peekSidebarOnCommandHold, Defaults.peekSidebarOnCommandHold)
         case .lightTerminalThemeName: assign(\.lightTerminalThemeName, Defaults.lightTerminalThemeName)
         case .darkTerminalThemeName: assign(\.darkTerminalThemeName, Defaults.darkTerminalThemeName)
         case .minimumContrast: assign(\.minimumContrast, Defaults.minimumContrast)
@@ -1356,6 +1370,11 @@ extension TerminalSettings {
         case .projectColorDisplayMode: (projectColorDisplayMode.label, Defaults.projectColorDisplayMode.label)
         case .sidebarBackgroundDepth:
             (Self.percentText(sidebarBackgroundDepth), Self.percentText(Defaults.sidebarBackgroundDepth))
+        case .peekSidebarOnCommandHold:
+            (
+                SettingSource.onOff(peekSidebarOnCommandHold),
+                SettingSource.onOff(Defaults.peekSidebarOnCommandHold)
+            )
         case .lightTerminalThemeName: (lightTerminalThemeName, Defaults.lightTerminalThemeName)
         case .darkTerminalThemeName: (darkTerminalThemeName, Defaults.darkTerminalThemeName)
         case .minimumContrast: (Self.ratioText(minimumContrast), Self.ratioText(Defaults.minimumContrast))

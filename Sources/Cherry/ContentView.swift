@@ -274,6 +274,22 @@ struct ContentView: View {
         // the docked + pane snap into place behind the floating sidebar.
         // Reveal/dismiss animations are driven by their explicit
         // `withAnimation` calls so the Cmd+S handoff can opt out cleanly.
+        // Holding ⌘ shows the hidden sidebar (`AppShortcutMonitor`'s
+        // sidebar peek); letting go hides it, unless the pointer is on it,
+        // where it stays as a hover reveal does.
+        .onChange(of: chromeState.isSidebarPeeking) { _, peeking in
+            if peeking {
+                guard isSidebarHidden, !isSidebarRevealed else { return }
+                cancelSidebarReveal()
+                cancelSidebarDismiss()
+                beginFloatingSidebarAnimation()
+                withAnimation(.snappy(duration: 0.18)) {
+                    isSidebarRevealed = true
+                }
+            } else if !isCursorInsideSidebarRevealRegion {
+                scheduleSidebarDismiss()
+            }
+        }
         .onChange(of: isSidebarHidden) { _, hidden in
             // When toggling from `(hidden, revealed)` to `shown`, dismiss
             // the floating sidebar within the same animation so it fades
@@ -570,7 +586,8 @@ struct ContentView: View {
                 return
             }
 
-            guard !isCursorInsideSidebarRevealRegion, isSidebarHidden, isSidebarRevealed else { return }
+            guard !isCursorInsideSidebarRevealRegion, !chromeState.isSidebarPeeking, isSidebarHidden, isSidebarRevealed
+            else { return }
             beginFloatingSidebarAnimation()
             withAnimation(.snappy(duration: 0.18)) {
                 isSidebarRevealed = false

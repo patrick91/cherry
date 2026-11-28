@@ -218,7 +218,7 @@ private func cardNames(_ group: ThemeGallery.Group?) -> [String] {
 
 // MARK: - Page resets
 
-@Test @MainActor func settingsWindowLookResetInterfaceListsAndResetsOnlyItsFourSettings() throws {
+@Test @MainActor func settingsWindowLookResetInterfaceListsAndResetsOnlyItsOwnSettings() throws {
     let defaults = privateDefaults("SettingsWindowLook")
     let settings = lookSettings(defaults)
     settings.appearance = .dark
@@ -231,6 +231,7 @@ private func cardNames(_ group: ThemeGallery.Group?) -> [String] {
 
     #expect(InterfaceSettingsPage.resetSettings == [
         .appearance, .sidebarTerminalPathDisplayMode, .projectColorDisplayMode, .sidebarBackgroundDepth,
+        .peekSidebarOnCommandHold,
     ])
     let changes = settings.changes(in: InterfaceSettingsPage.resetSettings)
     #expect(changes.map(\.title) == ["Color scheme", "Paths in the sidebar", "Project colors", "Sidebar contrast"])
@@ -343,8 +344,8 @@ private func lookSearchContext(_ settings: TerminalSettings, defaults: UserDefau
     let context = lookSearchContext(settings, defaults: defaults)
 
     let interface = InterfaceSettingsPage.searchRows(in: context)
-    #expect(interface.map(\.id) == [.interfaceColorScheme, .interfacePaths, .interfaceProjectColors, .interfaceSidebarContrast, .interfaceDesignPlaygrounds])
-    #expect(interface.map(\.value) == ["Auto", "Repo focused", "Accent", "8 %", nil])
+    #expect(interface.map(\.id) == [.interfaceColorScheme, .interfacePaths, .interfaceProjectColors, .interfaceSidebarContrast, .interfaceSidebarPeek, .interfaceDesignPlaygrounds])
+    #expect(interface.map(\.value) == ["Auto", "Repo focused", "Accent", "8 %", "On", nil])
     #expect(interface.allSatisfy { $0.route == .page(.interface) })
 
     let themes = ThemesSettingsPage.searchRows(in: context)

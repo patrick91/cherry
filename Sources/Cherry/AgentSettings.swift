@@ -71,7 +71,7 @@ enum AgentToolBrand: String, Equatable {
         case .codex: "openai"
         case .gemini: "gemini"
         case .pi: "pi"
-        case .openCode: nil
+        case .openCode: "opencode"
         }
     }
 

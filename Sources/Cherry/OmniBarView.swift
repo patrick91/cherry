@@ -5,7 +5,7 @@ import SwiftUI
 // and the scope's crumb, one list of rows, and a footer with a hint and
 // key caps for "Actions ⌘K" and "<primary> ↵". Rows show a command's
 // shortcut, a chevron when ↵ opens a list, and a project's, Mac's or tab's
-// detail on a second line; root results are grouped by kind (`OmniSections.grouped`).
+// detail right after its title; root results are grouped by kind (`OmniSections.grouped`).
 // Its keys come from the search field's own commands (arrows, ↵, ⇥, ⌫, Esc) and ⌘K from
 // `AppShortcutMonitor` while it is open; it installs no key monitor.
 
@@ -330,9 +330,9 @@ private struct OmniBarPanel: View {
         }
     }
 
-    /// A row with its detail under the title is taller.
+    /// Every row is one line.
     static func height(of row: OmniRow, metrics: OmniBarMetrics) -> CGFloat {
-        row.item.showsDetailBelowTitle ? metrics[.rowHeight] + metrics[.twoLineExtraHeight] : metrics[.rowHeight]
+        metrics[.rowHeight]
     }
 
     private var footer: some View {
@@ -514,12 +514,13 @@ private struct OmniBarRow: View {
             icon
                 .frame(width: metrics[.iconColumnWidth])
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 title
                     .font(.system(size: metrics[.titleFontSize]))
                     .lineLimit(1)
                     .truncationMode(.tail)
-                if row.item.showsDetailBelowTitle {
+                    .layoutPriority(1)
+                if row.item.showsDetailBesideTitle {
                     subtitle
                 }
             }
@@ -530,7 +531,7 @@ private struct OmniBarRow: View {
                     .fill(OmniBarColors.color(status))
                     .frame(width: 6, height: 6)
             }
-            if !row.item.showsDetailBelowTitle {
+            if !row.item.showsDetailBesideTitle {
                 if !row.item.detail.isEmpty {
                     Text(row.item.detail)
                         .font(.system(size: metrics[.detailFontSize] + 0.5))
@@ -570,7 +571,7 @@ private struct OmniBarRow: View {
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
     }
 
-    /// The second line: the detail, then the Mac in its colour.
+    /// After the title: the detail, then the Mac in its colour.
     private var subtitle: some View {
         HStack(spacing: 4) {
             if !row.item.detail.isEmpty {
@@ -608,22 +609,29 @@ private struct OmniBarRow: View {
     @ViewBuilder
     private var icon: some View {
         switch OmniRowIcon.resolve(row.item) {
+        // Every kind fits the same square, so a wide symbol (a folder)
+        // and a tall one (a house) look one size. An app icon's artwork
+        // leaves a margin inside its square, which its larger box makes up.
         case .app(let image):
             Image(nsImage: image)
                 .resizable()
                 .interpolation(.high)
                 .scaledToFit()
-                .frame(width: metrics[.iconSize] + 2.5, height: metrics[.iconSize] + 2.5)
+                .frame(width: metrics[.iconSize] * 1.25, height: metrics[.iconSize] * 1.25)
         case .logo(let image):
             Image(nsImage: image)
                 .resizable()
                 .renderingMode(.template)
+                .interpolation(.high)
                 .scaledToFit()
-                .frame(width: metrics[.iconSize] + 1.5, height: metrics[.iconSize] + 1.5)
+                .frame(width: metrics[.iconSize], height: metrics[.iconSize])
                 .foregroundStyle(.secondary)
         case .symbol(let name):
             Image(systemName: name)
-                .font(.system(size: metrics[.iconSize], weight: .medium))
+                .resizable()
+                .fontWeight(.medium)
+                .scaledToFit()
+                .frame(width: metrics[.iconSize], height: metrics[.iconSize])
                 .foregroundStyle(.secondary)
         }
     }

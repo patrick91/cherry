@@ -306,7 +306,7 @@ private func openProject(
     #expect(item.title == "Kept")
     #expect(item.kind == .terminal)
     #expect(item.projectName == harness.project.lastPathComponent)
-    #expect(BackgroundSessionPresentation.statusText(of: item) == "idle")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: item).label == "Idle")
     #expect(harness.requestIDs("kill") == [closedSession])
 }
 
@@ -341,7 +341,7 @@ private func openProject(
     #expect(model.sessions.allSatisfy { $0.projectName == harness.project.lastPathComponent })
     let command = try #require(model.sessions.first { $0.kind == .command })
     #expect(command.title == "server")
-    #expect(BackgroundSessionPresentation.statusText(of: command) == "running")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: command).label == "Running")
 
     // End Sessions: none goes to the background.
     ended.closeAllSessions(intent: .windowClosedEndingSessions)
@@ -437,7 +437,7 @@ private func openProject(
     #expect(model.sessions.count == 3)
     let done = try #require(model.sessions.first { $0.id == "s-done" })
     #expect(!done.isRunning)
-    #expect(BackgroundSessionPresentation.statusText(of: done) == "exit 2")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: done).label == "Exit 2")
     #expect(model.summary.runningCount == 2)
 
     let ending = try #require(model.end(sessionID: "s-running"))
@@ -832,17 +832,17 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
     }
     let idle = try #require(try await list(shell()))
     #expect(idle.displayTitle == harness.project.lastPathComponent)
-    #expect(BackgroundSessionPresentation.statusText(of: idle) == "idle")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: idle).label == "Idle")
     model.refresh()
     #expect(model.sessions == [idle])
 
     // Its shell runs a command, then it ends.
     let busy = try #require(try await list(shell(title: "npm run dev", foreground: "node")))
     #expect(busy.displayTitle == "npm run dev")
-    #expect(BackgroundSessionPresentation.statusText(of: busy) == "node")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: busy).label == "node")
     let ended = try #require(try await list(shell(title: "npm run dev").exited(code: 2, signal: nil)))
     #expect(ended.exitStatus == 2)
-    #expect(BackgroundSessionPresentation.statusText(of: ended) == "exit 2")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: ended).label == "Exit 2")
 }
 
 /// What a background session's program reports (OSC 7501) as the host
@@ -878,9 +878,9 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
     #expect(model.unreadSessionIDs.isEmpty)
     #expect(posted.value.isEmpty)
     let found = try #require(model.sessions.first { $0.id == "s-found" })
-    #expect(BackgroundSessionPresentation.statusText(of: found) == "done")
-    #expect(BackgroundSessionPresentation.tone(of: found) == .finished)
-    #expect(BackgroundSessionPresentation.statusText(of: try #require(model.sessions.first { $0.id == "s-asks" })) == "needs you")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: found).label == "Done")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: found).tone == .done)
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: try #require(model.sessions.first { $0.id == "s-asks" })).label == "Asks a question")
 
     func change(_ info: HostedSessionInfo) {
         harness.fake.connections.last(where: { !$0.isClosed })?.push(.event(.changed(info)))
@@ -897,8 +897,10 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
     #expect(store.unreadSessions(hostID: "host-a") == ["s-work"])
     #expect(await harness.fake.wait { model.sessions.first { $0.id == "s-work" }?.programState == .blocked })
     let blocked = try #require(model.sessions.first { $0.id == "s-work" })
-    #expect(BackgroundSessionPresentation.statusText(of: blocked) == "needs permission")
-    #expect(BackgroundSessionPresentation.tone(of: blocked) == .attention)
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: blocked).label == "Needs approval")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: blocked).tone == .attention)
+    // The panel shows what it asks under its title.
+    #expect(blocked.programMessage == "approve Bash: ls")
     // The same wait with another message is not posted again.
     change(agent("s-work", ProgramStatus(state: .blocked, kind: .permission, app: "claude-code", message: "approve Bash: ls -la")))
     try await Task.sleep(for: .milliseconds(200))
@@ -916,7 +918,7 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
     #expect(await harness.fake.wait { model.unreadSessionIDs == ["s-work", "s-found"] })
     #expect(posted.value.count == 1)
     #expect(await harness.fake.wait { model.sessions.first { $0.id == "s-found" }?.programState == .error })
-    #expect(BackgroundSessionPresentation.tone(of: try #require(model.sessions.first { $0.id == "s-found" })) == .failed)
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: try #require(model.sessions.first { $0.id == "s-found" })).tone == .failed)
 
     // Another wait of a session already waiting on something else is
     // posted; within its interval it is not.
@@ -1058,25 +1060,17 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
 }
 
 
-@Test func backgroundShellRowsNameAnAbbreviatedPathByItsFolderAndNeverRepeatTheProject() {
+@Test func backgroundShellRowsNameAnAbbreviatedPathByItsFolder() {
     func row(_ info: HostedSessionInfo) -> BackgroundSession {
         BackgroundSessionPresentation.session(info, hostID: "host-a")
     }
     // A shell whose host name is an abbreviated path ("…/github/…", as
-    // prompts and the sidebar shorten long ones) is named by its folder,
-    // and the project beside it is not repeated.
+    // prompts and the sidebar shorten long ones) is named by its folder.
     for name in ["…/github/fastapilabs/cloud", ".../github/fastapilabs/cloud"] {
         #expect(SessionDisplayTitle.isPathLike(name))
         let shell = row(ownSession("p", project: "/Users/tester/github/fastapilabs/cloud", name: name))
         #expect(BackgroundSessionPresentation.rowTitle(of: shell) == "cloud")
-        #expect(BackgroundSessionPresentation.detail(of: shell) == nil)
     }
-    // A title that is the project's name shows no detail; another does.
-    let same = row(ownSession("s", project: "/Users/tester/code/cross-auth", name: "cross-auth"))
-    #expect(BackgroundSessionPresentation.rowTitle(of: same) == "cross-auth")
-    #expect(BackgroundSessionPresentation.detail(of: same) == nil)
-    let other = row(ownSession("o", project: "/Users/tester/code/cloud", name: "Tilt", kind: "command", command: "Tilt"))
-    #expect(BackgroundSessionPresentation.detail(of: other) == "cloud")
     // "…" alone, or a sentence starting with it, is no path.
     #expect(!SessionDisplayTitle.isPathLike("… loading"))
     #expect(!SessionDisplayTitle.isPathLike("…/a b"))
@@ -1091,8 +1085,8 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
     #expect(command.title == "web")
     #expect(command.kind == .command)
     #expect(command.projectName == "cherry")
-    #expect(BackgroundSessionPresentation.statusText(of: command) == "running")
-    #expect(BackgroundSessionPresentation.tone(of: command) == .active)
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: command).label == "Running")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: command).tone == .busy)
 
     let agent = row(ownSession("a", project: project, name: "claude --resume", kind: "agent", agent: "Claude"))
     #expect(agent.title == "Claude")
@@ -1107,8 +1101,8 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
 
     let idle = row(ownSession("t", project: project, name: "zsh"))
     #expect(idle.title == "zsh")
-    #expect(BackgroundSessionPresentation.statusText(of: idle) == "idle")
-    #expect(BackgroundSessionPresentation.tone(of: idle) == .idle)
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: idle).label == "Idle")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: idle).tone == .quiet)
     #expect(row(ownSession("t2", project: project, name: "")).title == "t2")
 
     let busy = row(HostedSessionInfo(
@@ -1116,17 +1110,17 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
         owner: "CherryTests", tags: [PersistentSessionTag.project: project]
     ))
     #expect(busy.isBusy)
-    #expect(BackgroundSessionPresentation.statusText(of: busy) == "npm")
-    #expect(BackgroundSessionPresentation.tone(of: busy) == .active)
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: busy).label == "npm")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: busy).tone == .busy)
 
     let attached = row(ownSession("w", project: project, clients: 1))
-    #expect(BackgroundSessionPresentation.statusText(of: attached) == "attached")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: attached).label == "Attached")
 
     let ended = row(ownSession("e", project: project).exited(code: 3, signal: nil))
     #expect(ended.exitStatus == 3)
     #expect(!ended.isRunning)
-    #expect(BackgroundSessionPresentation.statusText(of: ended) == "exit 3")
-    #expect(BackgroundSessionPresentation.tone(of: ended) == .ended)
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: ended).label == "Exit 3")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: ended).tone == .quiet)
     #expect(row(ownSession("k", project: project).exited(code: 129, signal: 1)).exitStatus == 129)
     #expect(row(ownSession("n", project: nil)).projectName == "No project")
 
@@ -1444,7 +1438,7 @@ private func hostedAgent(_ id: String, name: String, title: String? = nil, proje
     _ = try await harness.control.list()
     model.refresh()
     let kept = try #require(model.sessions.first { $0.id == "s-kept" })
-    #expect(BackgroundSessionPresentation.statusText(of: kept) == "exit 0")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: kept).label == "Exited")
     try await Task.sleep(for: .milliseconds(200))
     #expect(harness.requestIDs("remove") == ["s-clean"])
 }
@@ -2539,7 +2533,7 @@ private let backgroundSessionsLinePlural = "Open or end them from Background Ses
     )
     let session = BackgroundSessionPresentation.session(info, hostID: "host-a")
     #expect(session.hostCrashed)
-    #expect(BackgroundSessionPresentation.statusText(of: session) == "host crashed")
+    #expect(BackgroundSessionPresentation.menuBarStatus(of: session).label == "Host crashed")
     #expect(info.statusText == "Host crashed")
     #expect(info.end?.message == "The session host crashed (see /tmp/host.log)")
 }
@@ -2642,3 +2636,4 @@ private let backgroundSessionsLinePlural = "Open or end them from Background Ses
     // A tab with no title: the project alone, no dangling separator.
     #expect(center.tabTitle("", projectRoot: "/Users/me/github/duck", machine: nil) == "duck")
 }
+

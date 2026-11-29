@@ -773,6 +773,8 @@ impl Session {
             modify_other_keys: session.modify_other_keys,
             // None from a holder older than link version 11.
             program_status: session.program_status,
+            // None from a holder older than link version 12.
+            program_resume: session.program_resume,
             // The holder keeps the Create's receipt for the next daemon.
             request_id: receipt.map(|receipt| receipt.request_id),
             ended_by: None,
@@ -2476,6 +2478,9 @@ impl Worker {
             }
             if let Some(records) = update.program_status {
                 info.program_status = records;
+            }
+            if let Some(resume) = update.program_resume {
+                info.program_resume = resume;
             }
             *info != before
         };

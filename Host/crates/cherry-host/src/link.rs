@@ -108,12 +108,15 @@
 //! - Version 11 adds program status records (OSC 7501) as a field:
 //!   `program_status` in `Info` and in the hello's session; an older
 //!   holder reports none.
+//! - Version 12 adds program resume (OSC 7577) as a field:
+//!   `program_resume` in `Info` (a change, `null` when it went) and in the
+//!   hello's session; an older holder reports none.
 //!
 //! Replies (`SnapshotReply`, `ScreenReply`, `DetachDone`) come in the order
 //! of their requests, and in order with the output: a `SnapshotReply` shows
 //! exactly the output before it, up to its `offset`.
 use anyhow::{bail, Context, Result};
-use cherry_protocol::ProgramStatus;
+use cherry_protocol::{ProgramResume, ProgramStatus};
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -122,7 +125,7 @@ use std::{
 };
 
 /// The link version this build speaks.
-pub const LINK_VERSION: u16 = 11;
+pub const LINK_VERSION: u16 = 12;
 /// The oldest link version whose holders answer the snapshot kind
 /// `resized`.
 pub const RESIZED_SNAPSHOT_VERSION: u16 = 5;
@@ -522,6 +525,10 @@ pub struct SessionState {
     /// older holder.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub program_status: Vec<ProgramStatus>,
+    /// Version 12: how to bring the program back (OSC 7577); none from an
+    /// older holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<ProgramResume>,
 }
 
 /// The `Create` that made a session, so that a daemon adopting it keeps
@@ -848,6 +855,14 @@ pub struct Info {
     /// when they changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_status: Option<Vec<ProgramStatus>>,
+    /// Version 12: how to bring the program back (OSC 7577), when it
+    /// changed; `null` when it went.
+    #[serde(
+        default,
+        deserialize_with = "changed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub program_resume: Option<Option<ProgramResume>>,
 }
 
 impl Info {

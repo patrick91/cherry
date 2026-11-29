@@ -342,6 +342,13 @@ pub struct SessionInfo {
     /// older than the field (holder link version 11).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub program_status: Vec<ProgramStatus>,
+    /// How to bring the session's program back once its session is gone
+    /// (OSC 7577 program resume): the command one of its programs reported,
+    /// with a token only the session's programs have. None when none did,
+    /// or when its program exited, and from a host or holder older than the
+    /// field (holder link version 12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_resume: Option<ProgramResume>,
     /// The `request_id` of the `Create` that made the session. It survives
     /// host restarts; None for a session whose host did not record it.
     #[serde(default)]
@@ -1004,6 +1011,41 @@ pub enum ProgramStatusKind {
     /// A kind a newer host knows.
     #[serde(other)]
     Unknown,
+}
+
+/// A program resume record (OSC 7577): the command that brings a program
+/// back once the terminal it ran in is gone, as the program reported it
+/// (https://www.superlogical.com/rex/docs/build/program-resume). The holder
+/// accepts a report only with the session's own token, within a minute of
+/// its time, from the session's program or one of its descendants, and
+/// drops it once that process has exited. The text is the program's:
+/// valid UTF-8 without control characters, but untrusted, and as
+/// sensitive as a shell startup file.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProgramResume {
+    /// The program (a bare name looked up on PATH when it is resumed, or an
+    /// absolute path) and its arguments, each one argument as it is.
+    pub argv: Vec<String>,
+    /// The absolute directory to resume it in: the report's `cwd`, else
+    /// the reporting process's directory when it was accepted. None when
+    /// neither was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The program sent `cwd`: it is not resumed once that directory is
+    /// gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cwd_reported: bool,
+    /// How the reporting process was started, its arguments as the system
+    /// keeps them, read when the report was accepted; None when they could
+    /// not be read. The app's resume rules compare it with `argv`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Vec<String>>,
+    /// The names of the processes above the reporting one, its parent
+    /// first and the session's program last (empty when it is the
+    /// session's program): the app does not resume a program something
+    /// other than a shell runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parents: Vec<String>,
 }
 
 /// A progress report's state (OSC 9;4).
@@ -2789,6 +2831,7 @@ mod tests {
             bracketed_paste: Some(true),
             modify_other_keys: Some(true),
             program_status: Vec::new(),
+            program_resume: None,
             request_id: Some("d7c0f7d8-8f5e-4a51-9f47-5d0c1f1f2a3b".into()),
             ended_by: None,
             holder_log: None,

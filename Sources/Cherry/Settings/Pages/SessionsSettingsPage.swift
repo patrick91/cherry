@@ -57,6 +57,7 @@ struct SessionsSettingsPage: View, SettingsPageContent {
             hostSection
             persistentSessionsSection
             tabsSection
+            ProgramResumeSettingsSection(settings: settings)
             backgroundSessionsSection
             SettingsPageFooter(caption: Self.footerCaption) {
                 VStack(alignment: .trailing, spacing: 3) {
@@ -370,6 +371,15 @@ struct SessionsSettingsPage: View, SettingsPageContent {
                 help: closeTabHelp,
                 keywords: ["exit", "exit status", "close", "shell"],
                 value: terminal.valueText(.closeTabsOnCleanExit)
+            ),
+            SettingsSearchRow(
+                id: .sessionsResumePrograms,
+                route: .page(.sessions),
+                section: "Resume programs",
+                title: TerminalSettings.Setting.resumePrograms.title,
+                help: ProgramResumeSettingsSection.automaticHelp,
+                keywords: ["resume", "restore", "restart", "osc 7577", "trust", "rules", "claude", "codex", "nvim"],
+                value: terminal.valueText(.resumePrograms)
             ),
             SettingsSearchRow(
                 id: .sessionsBackground,

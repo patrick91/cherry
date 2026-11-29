@@ -1147,6 +1147,9 @@ final class TerminalWorkspace: ObservableObject {
                 self?.persistentStateChanges.send()
             }
         }
+        for session in sessions where session.programResumeRules == nil {
+            session.programResumeRules = backendPolicy.programResumeRules
+        }
         for session in sessions where session.programDidExit == nil {
             session.programDidExit = { [weak self] session in
                 self?.tabProgramDidExit(session)
@@ -1772,6 +1775,7 @@ final class TerminalWorkspace: ObservableObject {
             agentConversations: backendPolicy.agentConversations
         )
         session.agentConversation = AgentConversation(record.agentConversation)
+        session.programResume = record.programResume
         if record.hasUnreadNotification == true { session.markUnread() }
         return session
     }
@@ -1827,6 +1831,8 @@ final class TerminalWorkspace: ObservableObject {
             agentConversations: backendPolicy.agentConversations
         )
         session.agentConversation = AgentConversation(record.agentConversation)
+        session.programResume = record.programResume
+        session.autoResumedAt = record.autoResumedAt
         session.showSystemSessionEnd(end, exitStatus: record.exitStatus)
         if record.hasUnreadNotification == true { session.markUnread() }
         return session
@@ -3748,6 +3754,35 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// `prepareConversationResume`). The ended tab's Restart says Resume;
     /// one launch takes it (`startShell`).
     @Published private(set) var conversationToResume: AgentConversation?
+    /// How the tab's program said to bring it back (OSC 7577,
+    /// `ProgramResume`), as This Mac's host last reported it while the
+    /// program ran; saved with the tab. Nil for other tabs, and once the
+    /// program that reported it exited.
+    @Published fileprivate(set) var programResume: ProgramResume?
+    /// What the next launch runs instead of the tab's own command: the
+    /// command of a program the system ended (`prepareConversationResume`).
+    /// The ended tab's Restart says Resume; one launch takes it.
+    @Published private(set) var programToResume: ProgramResume?
+    /// The workspace policy's resume rules
+    /// (`SessionBackendPolicy.programResumeRules`), set as a workspace takes
+    /// the tab: a tab the system ended runs `programToResume` or
+    /// `conversationToResume` by itself when they trust it
+    /// (`resumeAutomaticallyIfTrusted`). Nil resumes nothing by itself.
+    var programResumeRules: (@MainActor () -> ProgramResumeRules)?
+    /// When Cherry last resumed the tab by itself, until that launch ran
+    /// `autoResumeSettleTime`; saved with the tab. A program the system
+    /// ends again before then (a crash, a restart right after) comes back
+    /// with Resume: Cherry never resumes it by itself twice.
+    @Published fileprivate(set) var autoResumedAt: Date?
+    /// Why the ended tab's program was not resumed by itself (Resume's
+    /// help); nil once a launch started.
+    @Published private(set) var autoResumeDeclined: ProgramResumeUntrustedReason?
+    private var autoResumePending = false
+    private var autoResumeLaunching = false
+    static let autoResumeSettleTime: TimeInterval = 10
+    /// This launch's resume file, for a zsh terminal tab's shell to run at
+    /// its first prompt (`ProgramResume.fileEnvironmentKey`).
+    private var launchResumeFile: String?
     /// Asking for `agentConversation`: one at a time.
     private var agentConversationCapture: Task<Void, Never>?
     /// Something changed while it asked: it asks again after.
@@ -5638,7 +5673,9 @@ final class TerminalSession: ObservableObject, Identifiable {
             projectRoot: projectRoot,
             processID: id.uuidString,
             agentID: kind == .agent ? id.uuidString : nil,
-            environment: launchEnvironment,
+            environment: launchResumeFile.map {
+                launchEnvironment.merging([ProgramResume.fileEnvironmentKey: $0]) { $1 }
+            } ?? launchEnvironment,
             term: ShellProcessController.preferredTerminfo.term,
             initialSize: viewportSize,
             startupCommand: launchStartupCommand ?? launchCommand
@@ -5763,13 +5800,37 @@ final class TerminalSession: ObservableObject, Identifiable {
             && (persistentHosting == nil || persistentSessionToAdopt == nil)
         // A program this launch starts has a new conversation, unless it
         // resumes the one the system ended (once).
-        let resuming = startedCurrentProgram ? conversationToResume : nil
+        // A program that said how to resume it comes back that way, once.
+        let resumingProgram = startedCurrentProgram ? programToResume : nil
+        programToResume = nil
+        if startedCurrentProgram { programResume = nil }
+        let resuming = startedCurrentProgram && resumingProgram == nil ? conversationToResume : nil
         conversationToResume = nil
         if startedCurrentProgram, resuming == nil, agentConversation != nil {
             agentConversation = nil
         }
         (launchStartupCommand, lastAgentLaunchOutcome) = startedCurrentProgram
             ? commandWithAgentFlags(resuming: resuming) : (nil, nil)
+        launchResumeFile = nil
+        if let resumingProgram {
+            startResumedProgram(resumingProgram)
+        }
+        if startedCurrentProgram {
+            let autoResumed = autoResumeLaunching
+            autoResumeDeclined = nil
+            if autoResumed || autoResumedAt != nil {
+                autoResumedAt = autoResumed ? Date() : nil
+                persistentStateDidChange?()
+            }
+            if autoResumed {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.autoResumeSettleTime) { [weak self] in
+                    guard let self, self.activeLaunchID == launchID, self.isRunning, self.autoResumedAt != nil
+                    else { return }
+                    self.autoResumedAt = nil
+                    self.persistentStateDidChange?()
+                }
+            }
+        }
         cancelPersistentReconnect()
         if let hostedAttachment {
             hostedAttachmentStatus = .active
@@ -6698,7 +6759,7 @@ final class TerminalSession: ObservableObject, Identifiable {
             persistentLaunchRequestID = nil
             persistentStateDidChange?()
         }
-        if holderLost || systemEnd != nil, kind == .agent {
+        if holderLost || systemEnd != nil {
             // Its program was killed with its holder, or with its Mac:
             // Restart resumes its conversation, as after a restart of This
             // Mac.
@@ -6849,6 +6910,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // Program status never passes through the adapter: the host keeps
         // the records (its stream keeps OSC 7501 from every surface).
         applyProgramStatus(info.programStatus)
+        applyProgramResume(info.programResume)
         let passesThrough = !resynchronizing && adapterPassesSignalsThrough
         // A device's tab takes its directory from the host even while the
         // adapter passes signals through: the surface ignores an OSC 7 of
@@ -7299,7 +7361,7 @@ final class TerminalSession: ObservableObject, Identifiable {
             exitCode = exitStatus
         } else if kind == .command, restartOnExit {
             scheduleAutoRestartAfterExit()
-        } else if kind == .agent {
+        } else {
             prepareConversationResume()
         }
         bumpRevision()
@@ -7365,11 +7427,108 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// conversation its CLI had last (`conversationToResume`), when its
     /// command can.
     private func prepareConversationResume() {
-        guard !isRunning, conversationCLI != nil, let launchCommand, let conversation = agentConversation,
+        prepareProgramResume()
+        defer { scheduleAutomaticResume() }
+        guard kind == .agent, !isRunning, conversationCLI != nil, let launchCommand, let conversation = agentConversation,
               AgentConversationResume.commandLine(resuming: conversation, from: launchCommand) != nil
         else { return }
         conversationToResume = conversation
         bumpRevision()
+    }
+
+    // MARK: Program resume (OSC 7577)
+
+    /// On the next main-loop turn (a restored tab is added to its workspace
+    /// by then, which gives it its rules), resume what the tab would by
+    /// itself when the rules trust it.
+    private func scheduleAutomaticResume() {
+        guard programToResume != nil || conversationToResume != nil, !autoResumePending else { return }
+        autoResumePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.autoResumePending = false
+            self.resumeAutomaticallyIfTrusted()
+        }
+    }
+
+    /// Runs the ended tab's `programToResume` when a resume rule trusts it
+    /// (`ProgramResumeRules.trust`), or its agent's `conversationToResume`
+    /// while its CLI's built-in rule is on, as Resume would; once
+    /// (`autoResumedAt`). Otherwise the tab keeps saying Resume, and why is
+    /// `autoResumeDeclined`.
+    private func resumeAutomaticallyIfTrusted() {
+        guard !isRunning, activeLaunchID == nil, let rules = programResumeRules?() else { return }
+        let trust: ProgramResumeTrust
+        let name: String
+        if let programToResume {
+            trust = rules.trust(programToResume)
+            name = programToResume.programName
+        } else if let conversation = conversationToResume {
+            name = conversation.cli.executableName
+            trust = rules.trustsAgent(conversation.cli)
+                ? .trusted(rule: name) : .untrusted(rules.rules.isEmpty ? .off : .noRule)
+        } else {
+            return
+        }
+        switch trust {
+        case .untrusted(let reason):
+            autoResumeDeclined = reason
+            SessionLog.notice("[resume] tab \(id.uuidString): not resuming \(name) by itself (\(reason.rawValue))")
+        case .trusted(let rule) where autoResumedAt != nil:
+            autoResumeDeclined = .alreadyTried
+            SessionLog.notice("[resume] tab \(id.uuidString): not resuming \(name) by itself again (rule \(rule))")
+        case .trusted(let rule):
+            SessionLog.notice("[resume] tab \(id.uuidString): resuming \(name) by itself (rule \(rule))")
+            autoResumeLaunching = true
+            defer { autoResumeLaunching = false }
+            _ = restart()
+        }
+    }
+
+    /// Takes the resume record This Mac's host reports for the tab's
+    /// program while it runs (`ProgramResume`), and saves it with the tab.
+    private func applyProgramResume(_ resume: ProgramResume?) {
+        guard isRunning, isPersistentLocalSession, persistentHosting?.profile.isThisMac ?? false,
+              resume != programResume
+        else { return }
+        programResume = resume
+        if let resume {
+            SessionLog.debug("[resume] tab \(id.uuidString): its program resumes with \(resume.argv.count) argument(s)")
+        }
+        persistentStateDidChange?()
+    }
+
+    /// The system ended the tab's program (as for `conversationToResume`):
+    /// the next start runs the command it reported, when it may still run
+    /// (its directory is there) and this Mac's `cherry` can start it. Never
+    /// a command's tab, which runs its project's command again.
+    private func prepareProgramResume() {
+        guard !isRunning, kind != .command, let resume = programResume, resume.isRunnable,
+              ProgramResumeFiles.cliPath != nil
+        else { return }
+        programToResume = resume
+        bumpRevision()
+    }
+
+    /// This launch runs `resume`'s command in its directory: a zsh terminal
+    /// tab's shell as its foreground job at its first prompt (its job when
+    /// the program exits), any other tab as its program. The command goes
+    /// through a file `cherry host resume` reads, never shell text.
+    private func startResumedProgram(_ resume: ProgramResume) {
+        guard let cli = ProgramResumeFiles.cliPath, let file = ProgramResumeFiles.write(resume) else {
+            SessionLog.notice("[resume] tab \(id.uuidString): cannot write its resume command; it starts as before")
+            return
+        }
+        if let directory = resume.existingDirectory {
+            workingDirectory = directory
+        }
+        SessionLog.notice("[resume] tab \(id.uuidString) resumes \(resume.programName)")
+        if kind == .terminal, ShellProcessController.defaultShellName == "zsh" {
+            launchResumeFile = file.path
+        } else {
+            launchStartupCommand = "\(ShellQuoting.singleQuoted(cli)) host resume \(ShellQuoting.singleQuoted(file.path))"
+            lastAgentLaunchOutcome = nil
+        }
     }
 
     /// How this tab's program ended, as its saved record keeps it

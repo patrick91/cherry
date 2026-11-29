@@ -135,6 +135,7 @@ import Testing
     #expect(sessionsResults("socket").first == .sessionsHost)
     #expect(sessionsResults("end all") == [.sessionsBackground])
     #expect(sessionsResults("exit status") == [.sessionsCloseTabOnExit])
+    #expect(sessionsResults("only agents") == [.sessionsMenuBarAgentsOnly])
 
     // Rows say their values.
     let onQuit = try #require(rows.first { $0.id == .sessionsOnQuit })
@@ -144,8 +145,9 @@ import Testing
     #expect(background.section == "Background sessions")
     #expect(background.value == "No sessions are running in the background")
     // Every row opens the Sessions page.
-    let ids: [SettingsRowID] = [.sessionsHost, .sessionsPersistLocal, .sessionsOnQuit, .sessionsCloseTabOnExit, .sessionsBackground]
+    let ids: [SettingsRowID] = [.sessionsHost, .sessionsPersistLocal, .sessionsOnQuit, .sessionsCloseTabOnExit, .sessionsBackground, .sessionsMenuBarAgentsOnly]
     for id in ids {
         #expect(rows.first { $0.id == id }?.route == .page(.sessions), Comment(rawValue: id.rawValue))
     }
 }
+

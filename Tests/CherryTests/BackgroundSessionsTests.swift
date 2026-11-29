@@ -2637,3 +2637,36 @@ private let backgroundSessionsLinePlural = "Open or end them from Background Ses
     #expect(center.tabTitle("", projectRoot: "/Users/me/github/duck", machine: nil) == "duck")
 }
 
+
+/// The menu bar panel leaves out shells at rest, and everything but agents
+/// with Agents only; a running program shows its sidebar logo.
+@Test func theMenuBarPanelListsNoShellAtRestAndOnlyAgentsWhenAsked() {
+    let project = "/Users/tester/code/cloud"
+    func row(_ info: HostedSessionInfo) -> BackgroundSession {
+        BackgroundSessionPresentation.session(info, hostID: "host-a")
+    }
+    func shows(_ session: BackgroundSession, unread: Bool = false, agentsOnly: Bool = false) -> Bool {
+        MenuBarPanelFilter.shows(session, isUnread: unread, agentsOnly: agentsOnly)
+    }
+    let idle = row(ownSession("t", project: project, name: "zsh"))
+    let attached = row(ownSession("w", project: project, clients: 1))
+    let busy = row(ownSession("b", project: project, name: "sc ui", foreground: "python3.15"))
+    let ended = row(ownSession("e", project: project).exited(code: 3, signal: nil))
+    let reporting = row(ownSession("r", project: project, programStatus: [ProgramStatus(state: .done, app: "brew")]))
+    let command = row(ownSession("c", project: project, name: "npm", kind: "command", command: "web"))
+    let agent = row(ownSession("a", project: project, name: "Fix it", kind: "agent", agent: "Claude"))
+
+    #expect(!shows(idle))
+    #expect(!shows(attached))
+    #expect(shows(idle, unread: true))
+    #expect(shows(busy) && shows(ended) && shows(reporting) && shows(command) && shows(agent))
+    for session in [idle, busy, ended, reporting, command] {
+        #expect(!shows(session, unread: true, agentsOnly: true))
+    }
+    #expect(shows(agent, agentsOnly: true))
+
+    #expect(SidebarTerminalProgramFormatter.logoResourceName(command: "sc ui", foreground: "python3.15") == "shortcake")
+    #expect(SidebarTerminalProgramFormatter.logoResourceName(command: "my-server", foreground: "python3.15") == "python")
+    #expect(SidebarTerminalProgramFormatter.logoResourceName(command: "cloud", foreground: nil) == nil)
+}
+

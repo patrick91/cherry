@@ -633,15 +633,29 @@ struct MenuBarAgentsPanel: View {
     /// This app's sessions no open tab shows (`BackgroundSessionsModel`).
     @ObservedObject var background: BackgroundSessionsModel
     @State private var listHeight: CGFloat = 96
+    /// Agents only (Settings › Sessions): background terminals and
+    /// commands are left out.
+    @AppStorage(MenuBarPanelFilter.agentsOnlyKey) private var agentsOnly = false
 
     // Grow the panel to fit its rows so a handful of agents never scrolls; only once
     // the list would exceed this height does it start scrolling.
     private static let maxListHeight: CGFloat = 520
 
+    /// The background sessions a list shows (`MenuBarPanelFilter`).
+    private func shown(in list: BackgroundSessionsModel) -> [BackgroundSession] {
+        list.sessions.filter {
+            MenuBarPanelFilter.shows($0, isUnread: list.unreadSessionIDs.contains($0.id), agentsOnly: agentsOnly)
+        }
+    }
+
+    private var showsBackground: Bool {
+        ([background] + background.devices).contains { !shown(in: $0).isEmpty }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.groups.isEmpty && background.allSessions.isEmpty {
-                Text("No agents or background sessions")
+            if model.groups.isEmpty && !showsBackground {
+                Text(agentsOnly ? "No agents" : "No agents or background sessions")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -654,10 +668,10 @@ struct MenuBarAgentsPanel: View {
                         if !model.groups.isEmpty {
                             agentList
                         }
-                        if !model.groups.isEmpty, !background.allSessions.isEmpty {
+                        if !model.groups.isEmpty, showsBackground {
                             Divider().padding(.horizontal, 12).padding(.top, 6)
                         }
-                        if !background.allSessions.isEmpty {
+                        if showsBackground {
                             backgroundSection
                         }
                     }
@@ -720,8 +734,8 @@ struct MenuBarAgentsPanel: View {
                 .foregroundStyle(.secondary)
             }
             // This Mac's, then each device's under its name (phase 3).
-            let devices = background.devices.filter { !$0.sessions.isEmpty }
-            if !devices.isEmpty, !background.sessions.isEmpty {
+            let devices = background.devices.filter { !shown(in: $0).isEmpty }
+            if !devices.isEmpty, !shown(in: background).isEmpty {
                 deviceHeader("This Mac")
             }
             rows(of: background)
@@ -747,7 +761,7 @@ struct MenuBarAgentsPanel: View {
     /// A list's sessions under their projects' names (the list is sorted by
     /// project).
     private func rows(of list: BackgroundSessionsModel) -> some View {
-        ForEach(MenuBarBackgroundGroup.groups(of: list.sessions)) { group in
+        ForEach(MenuBarBackgroundGroup.groups(of: shown(in: list))) { group in
             MenuBarProjectHeader(name: group.projectName)
             ForEach(group.sessions) { item in
                 MenuBarBackgroundSessionRow(
@@ -780,6 +794,24 @@ struct MenuBarAgentsPanel: View {
         }
         .padding(.top, 5)
         .padding(.bottom, 6)
+    }
+}
+
+/// Which background sessions the panel lists: with Settings › Sessions'
+/// "Show only agents in the menu bar", agents;
+/// otherwise every one but a shell at rest (running no command, reporting
+/// nothing, with no news), which says nothing worth a row. Ended ones stay
+/// for their exit.
+enum MenuBarPanelFilter {
+    static let agentsOnlyKey = "menuBar.agentsOnly"
+
+    static func shows(_ session: BackgroundSession, isUnread: Bool, agentsOnly: Bool) -> Bool {
+        if agentsOnly { return session.kind == .agent }
+        guard session.kind == .terminal, session.isRunning, !session.isBusy, !isUnread else { return true }
+        switch session.programState {
+        case nil, .idle?, .unknown?: return false
+        case .working?, .blocked?, .done?, .error?: return true
+        }
     }
 }
 
@@ -885,7 +917,7 @@ private struct MenuBarSessionRow<Trailing: View>: View {
                     MenuBarStatusBadge(status: status)
                 }
             }
-            if !message.isEmpty {
+            if !message.isEmpty, message != title {
                 // Under the title, across the row's width.
                 Button(action: open) {
                     Text(message)
@@ -1009,14 +1041,19 @@ private struct MenuBarBackgroundSessionRow: View {
         switch item.kind {
         case .agent:
             MenuBarAgentGlyph(agentKey: item.agentKey ?? item.title)
-        case .command:
-            Image(systemName: "play.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-        case .terminal:
-            Image(systemName: "terminal")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+        case .command, .terminal:
+            // What it runs, by the logo its sidebar row shows (`sc ui`,
+            // `python3.15`), else its kind's symbol.
+            if let name = SidebarTerminalProgramFormatter.logoResourceName(
+                command: BackgroundSessionPresentation.rowTitle(of: item),
+                foreground: item.foregroundName
+            ), let image = AgentLogoLoader.image(named: name) {
+                MenuBarLogo(image: image)
+            } else {
+                Image(systemName: item.kind == .command ? "play.fill" : "terminal")
+                    .font(.system(size: item.kind == .command ? 10 : 11))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
@@ -1068,11 +1105,7 @@ private struct MenuBarAgentGlyph: View {
     var body: some View {
         if let name = AgentToolBrand.logoResourceName(forAgentKey: agentKey),
            let image = AgentLogoLoader.image(named: name) {
-            Image(nsImage: image)
-                .resizable()
-                .renderingMode(.template)
-                .scaledToFit()
-                .foregroundStyle(Color.primary.opacity(0.85))
+            MenuBarLogo(image: image)
         } else {
             Image(systemName: "terminal")
                 .font(.system(size: 11))
@@ -1081,7 +1114,20 @@ private struct MenuBarAgentGlyph: View {
     }
 }
 
-/// Loads an agent's logo SVG (`Resources/AgentLogos`) for template rendering;
+/// A logo as a template, tinted to the label colour.
+private struct MenuBarLogo: View {
+    let image: NSImage
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .renderingMode(.template)
+            .scaledToFit()
+            .foregroundStyle(Color.primary.opacity(0.85))
+    }
+}
+
+/// Loads an agent's or program's logo SVG (`Resources/AgentLogos`, `ProgramLogos`) for template rendering;
 /// the menu-bar agent list and the Omni bar share it.
 enum AgentLogoLoader {
     @MainActor private static var cache: [String: NSImage?] = [:]
@@ -1090,6 +1136,7 @@ enum AgentLogoLoader {
         // `.process` flattens the resource tree, so the SVGs live at the bundle root,
         // not under AgentLogos/ — try the subdirectory first, then the flattened path.
         let url = CherryResources.bundle.url(forResource: name, withExtension: "svg", subdirectory: "AgentLogos")
+            ?? CherryResources.bundle.url(forResource: name, withExtension: "svg", subdirectory: "ProgramLogos")
             ?? CherryResources.bundle.url(forResource: name, withExtension: "svg")
         let image = url.flatMap { NSImage(contentsOf: $0) }
         cache[name] = image

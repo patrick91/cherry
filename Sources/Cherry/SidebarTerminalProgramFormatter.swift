@@ -63,6 +63,13 @@ enum SidebarTerminalProgramFormatter {
         return label(title: title, detail: detail, descriptor: descriptor)
     }
 
+    /// The logo of what a session runs, as its sidebar row shows it: from
+    /// its command or title, else its foreground program (`python3.15`).
+    static func logoResourceName(command: String, foreground: String?) -> String? {
+        label(for: command, workingDirectory: "/", homeDirectory: "/")?.leadingIconResourceName
+            ?? foreground.flatMap { ProgramCatalog.descriptor(forExecutable: $0)?.logoResourceName }
+    }
+
     private static func appTitleLabel(for title: String) -> SidebarTerminalPathLabel? {
         guard let separator = title.range(of: " - ", options: .backwards) else { return nil }
 

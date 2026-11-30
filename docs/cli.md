@@ -450,9 +450,13 @@ project like any other.
   sentence's punctuation; from the caller's tab's directory, then its
   project). Each is looked at on its Mac at once (over the device's SSH
   connection, all paths together); a folder lists in the panel.
-- Then a toast in the caller's window ("Codex shared preview.png", with
-  `message` under it and View) opens them one after another (⌘← ⌘→);
-  its time runs only while the window is key. `open` opens the panel at
+- Then a card in the bottom right of the caller's window shows the first
+  file's thumbnail (Quick Look's; another Mac's file is copied here for it
+  when it is at most 20 MB, else its kind's icon), stacked with a count
+  when there are several, with "Codex shared preview.png" and `message`
+  under it. A click on it (or View, on hover) opens them one after another
+  (⌘← ⌘→), and the file can be dragged out of it; it stays 12 s, its
+  time running only while the window is key and the pointer is not on it. `open` opens the panel at
   once instead, in front but without taking the keyboard from what the
   user types in; agents pass it only when the user asked to see the files.
   With no window to put a toast in, the panel opens so too.

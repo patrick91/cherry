@@ -1,6 +1,8 @@
 import AppKit
 import CherryControl
 import Foundation
+import QuickLookThumbnailing
+import UniformTypeIdentifiers
 
 // MARK: - preview_files (`cherry preview PATH…`)
 //
@@ -9,8 +11,9 @@ import Foundation
 // it can name no file of This Mac). Each path is found as a ⌘-click finds
 // one (`QuickViewLink`: relative paths from the caller's directory, then
 // its tab's directory and project; `path:LINE`), and Cherry answers which
-// were found. Then a toast in the caller's window ("Codex shared
-// preview.png", View) opens them, or, with `open`, the panel opens at once.
+// were found. Then a card in the caller's window with the first file's
+// thumbnail ("Codex shared preview.png", View) opens them, or, with
+// `open`, the panel opens at once.
 
 /// Files an agent shared, as `CherryControlServer.previewPresenter` shows
 /// them.
@@ -18,6 +21,8 @@ import Foundation
 struct QuickViewShare {
     /// One per file found, in the order asked.
     let requests: [QuickViewRequest]
+    /// The first of them, when it is a file (nil: a folder).
+    let firstFile: QuickViewFoundFile?
     let source: QuickViewFileSource
     /// The caller's tab's name ("Codex"), or "An agent".
     let sharer: String
@@ -34,15 +39,54 @@ struct QuickViewShare {
         return "\(requests.count) files"
     }
 
-    /// The toast that offers them: "Codex shared preview.png", View.
+    /// The toast that offers them: a card with the first file's thumbnail,
+    /// "Codex shared preview.png", View.
     func toast(view: @escaping @MainActor () -> Void) -> ProjectWindowToast {
         ProjectWindowToast(
             name: sharer,
             predicate: " shared \(what)",
             message: message,
             action: .init(title: "View", perform: view),
+            length: .long,
             pausesWhileUnattended: true,
-            symbolName: "eye.circle.fill"
+            symbolName: "eye.circle.fill",
+            thumbnail: thumbnail()
+        )
+    }
+
+    /// The largest file of another Mac copied here only for its thumbnail;
+    /// a larger one shows its kind's icon (View still copies it).
+    static let thumbnailCopyLimit: Int64 = 20_000_000
+    /// The thumbnail's size in points (the card's picture, about).
+    static let thumbnailSize = CGSize(width: 448, height: 296)
+
+    /// The first file's Quick Look thumbnail, made from the file here (This
+    /// Mac's where it is, another Mac's copy in `QuickViewCache`, which View
+    /// then reuses); a folder of This Mac's shows its icon and drags out.
+    func thumbnail() -> ProjectWindowToast.Thumbnail {
+        let path = requests.first?.candidates.first?.path ?? ""
+        let type = firstFile == nil
+            ? UTType.folder
+            : UTType(filenameExtension: (path as NSString).pathExtension) ?? .data
+        let file = firstFile
+        let source = source
+        let scale = window?.backingScaleFactor ?? 2
+        return ProjectWindowToast.Thumbnail(
+            count: requests.count,
+            placeholder: NSWorkspace.shared.icon(for: type),
+            load: {
+                guard let file else {
+                    guard !source.machine.isRemote else { return nil }
+                    return .init(image: nil, file: URL(fileURLWithPath: path))
+                }
+                if source.machine.isRemote, (file.size ?? .max) > Self.thumbnailCopyLimit { return nil }
+                guard case let .local(url) = await source.copy(file, refresh: false) else { return nil }
+                let request = QLThumbnailGenerator.Request(
+                    fileAt: url, size: Self.thumbnailSize, scale: scale, representationTypes: .thumbnail
+                )
+                let image = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request).nsImage
+                return .init(image: image, file: url)
+            }
         )
     }
 
@@ -110,10 +154,12 @@ extension CherryControlServer {
         }
         var files: [PreviewFilesResult.File] = []
         var found: [QuickViewRequest] = []
+        var firstFile: QuickViewFoundFile?
         for (index, path) in paths.enumerated() {
             switch looks[index] ?? .missing {
             case let .file(file, line):
                 files.append(.init(path: path, foundPath: file.path, kind: "file"))
+                if found.isEmpty { firstFile = file }
                 found.append(QuickViewRequest(
                     machine: context.machine, linkText: path, candidates: [QuickViewCandidate(path: file.path, line: line)]
                 ))
@@ -140,6 +186,7 @@ extension CherryControlServer {
             ?? fallback
         let share = QuickViewShare(
             requests: found,
+            firstFile: firstFile,
             source: source,
             sharer: caller?.title.nilIfEmpty ?? "An agent",
             message: message,

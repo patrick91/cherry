@@ -304,10 +304,20 @@ mobile-gateway" <key> cherry-mobile <name>`, docs/specs/mobile-pairing.md).
 sshd runs it whatever the phone asks, with the phone's command line in
 `SSH_ORIGINAL_COMMAND`, and it runs, as this same `cherry`, only what Cherry
 for iOS sends: `host control --no-start`, which then relays only `list`,
-`subscribe`, `ping`, `screen` and `send_input` and answers any other request
+`subscribe`, `ping`, `screen`, `send_input` and `create` and answers any other request
 `not_allowed` itself (`--allow-requests`, hidden); `host attach ID
 --detach-key none --client-id mobile-…`; and `host transcript ID [--limit N]
-[--after CURSOR]`, each with `--expected-host-id` if given. The phone's
+[--after CURSOR]`, each with `--expected-host-id` if given, and `host
+upload NAME` (a plain file name), which keeps standard input in
+`uploads/` of this user's cache (0700, a 0600 file, at most 64 MiB, kept 7
+days) and prints `{"path": …}`: what Cherry for iOS attaches to a message;
+and `host file ID PATH` (PATH absolute or `~/…`, no `..`), which prints a
+picture or PDF (PNG, JPEG, GIF, WebP, HEIC or PDF by its first bytes, a
+regular file of at most 32 MiB) only when it is one of the uploads or the
+session's agent conversation (`host transcript`'s latest 2000 entries)
+names it, whole, as it is, from `~/` or relative to the session's folder or
+the one its program reported (`shared.rs`): the pictures the conversation
+in Cherry for iOS shows. The phone's
 locator (`/bin/sh -c SCRIPT cherry-mobile …`) is answered with this
 `cherry`'s path and never run. The program the phone names is ignored; any
 other command, option, a shell or a subsystem is refused (exit 1, "this key

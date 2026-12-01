@@ -94,13 +94,15 @@ and the sheet says why.
 gives back the terminal an attachment needs. sshd runs the gateway, `cherry
 host mobile-gateway` (Host/README.md), for whatever the phone asks. It runs
 only what Cherry for iOS sends: `host control --no-start`, relaying only
-`list`, `subscribe`, `ping`, `screen` and `send_input` (no `create`, `kill`,
+`list`, `subscribe`, `ping`, `screen`, `send_input` and `create` (no `kill`,
 `remove`, `shutdown`, `replace` or `update`), `host attach` with no detach
-key and a `mobile-…` client ID, and `host transcript`; its locator script is
+key and a `mobile-…` client ID, `host transcript`, `host upload` (a plain
+file name) and `host file` (a picture or PDF of an upload, or one the
+session's agent conversation names); its locator script is
 answered with the gateway's path, never run. A shell, any other command or
-option, a subsystem or another host is refused. The phone can still see and
-type into Cherry's sessions, and a terminal session runs what it types: the
-key narrows what the phone reaches, not what a session can do.
+option, a subsystem or another host is refused. The phone can still see,
+start and type into Cherry's sessions, and a terminal session runs what it
+types: the key narrows what the phone reaches, not what a session can do.
 
 A line for the key that Cherry wrote (with the marker) is replaced, so
 pairing again renames it. A line of the user's with the key is left alone.

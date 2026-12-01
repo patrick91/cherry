@@ -8,9 +8,13 @@
 //! - its locator (`/bin/sh -c SCRIPT cherry-mobile [PATH]`), never run: the
 //!   answer is this cherry's path;
 //! - `host control --no-start`, relaying only the requests the phone makes
-//!   (`PHONE_REQUESTS`: no `create`, `kill` or `replace`);
+//!   (`PHONE_REQUESTS`: `create`, but no `kill`, `remove` or `replace`);
 //! - `host attach ID --detach-key none --client-id mobile-…`;
 //! - `host transcript ID [--limit N] [--after CURSOR]`;
+//! - `host file ID PATH`, a picture or PDF the session's agent showed
+//!   (`shared.rs`): PATH absolute or `~/…`, no `..`;
+//! - `host upload NAME`, a file the phone attaches to a reply (`upload.rs`):
+//!   NAME only letters, digits, spaces and `.-_()`, not first `-` or `.`;
 //!
 //! each with `--expected-host-id` if given. The program the phone names
 //! (its first word) is never run; nor are other options, a shell, a
@@ -21,8 +25,17 @@ use cherry_protocol::MAX_CLIENT_ID_BYTES;
 use std::{os::unix::process::CommandExt, process::Command};
 
 /// The control requests Cherry for iOS makes: it lists and follows
-/// sessions, reads their screens and types into them.
-pub const PHONE_REQUESTS: &[&str] = &["list", "subscribe", "ping", "screen", "send_input"];
+/// sessions, reads their screens, types into them and starts new ones (an
+/// agent or a shell in a folder, as a new tab on the Mac would). It never
+/// ends, removes or replaces one.
+pub const PHONE_REQUESTS: &[&str] = &[
+    "list",
+    "subscribe",
+    "ping",
+    "screen",
+    "send_input",
+    "create",
+];
 
 /// The longest command line looked at.
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
@@ -98,7 +111,11 @@ pub fn plan(original: Option<&str>) -> Result<Plan, String> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let (command, rest) = match words.as_slice() {
         [_program, "host", command, rest @ ..] => (*command, rest),
-        _ => return Err("it runs only cherry host control, attach and transcript".into()),
+        _ => {
+            return Err(
+                "it runs only cherry host control, attach, transcript, upload and file".into(),
+            )
+        }
     };
     let options = Options::parse(rest)?;
     let mut arguments = vec!["host".to_owned(), command.to_owned()];
@@ -136,7 +153,20 @@ pub fn plan(original: Option<&str>) -> Result<Plan, String> {
                 arguments.push(format!("--after={}", transcript_cursor(cursor)?));
             }
         }
-        _ => return Err("it runs only cherry host control, attach and transcript".into()),
+        "upload" => {
+            options.only(&[], 1)?;
+            arguments.push(upload_name(options.positional[0])?.to_owned());
+        }
+        "file" => {
+            options.only(&["--expected-host-id"], 2)?;
+            arguments.push(session_id(options.positional[0])?);
+            arguments.push(file_path(options.positional[1])?.to_owned());
+        }
+        _ => {
+            return Err(
+                "it runs only cherry host control, attach, transcript, upload and file".into(),
+            )
+        }
     }
     if let Some(id) = options.value("--expected-host-id") {
         arguments.push(format!(
@@ -205,7 +235,7 @@ impl<'a> Options<'a> {
         if self.positional.len() != positional {
             return Err(match positional {
                 0 => "the command takes no arguments".into(),
-                _ => "the command takes a session ID".into(),
+                _ => "the command takes one argument".into(),
             });
         }
         Ok(())
@@ -242,6 +272,30 @@ fn client_id(text: &str) -> Result<&str, String> {
         });
     ok.then_some(text)
         .ok_or_else(|| "a client ID is mobile-<letters and digits>".into())
+}
+
+/// A path the phone asks for: absolute or `~/…`, without `..` or control
+/// characters (`shared.rs` decides whether it is shown).
+fn file_path(text: &str) -> Result<&str, String> {
+    let ok = text.len() <= 4096
+        && (text.starts_with('/') || text.starts_with("~/"))
+        && !text.chars().any(char::is_control)
+        && !text.split('/').any(|part| part == "..");
+    ok.then_some(text)
+        .ok_or_else(|| "a file is an absolute path".into())
+}
+
+/// A file name the phone gives an upload: letters, digits, spaces and
+/// `.-_()`, not first `-` or `.`; upload.rs makes it safe again.
+fn upload_name(text: &str) -> Result<&str, String> {
+    let ok = !text.is_empty()
+        && text.len() <= crate::upload::MAX_NAME_BYTES
+        && !text.starts_with(['-', '.'])
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '(' | ')'));
+    ok.then_some(text)
+        .ok_or_else(|| "a file name is letters, digits, spaces and .-_()".into())
 }
 
 /// `v1:` and letters, digits, `:`, `-`, `_` or `.`; transcript.rs reads it.
@@ -333,7 +387,7 @@ mod tests {
                 "host",
                 "control",
                 "--no-start",
-                "--allow-requests=list,subscribe,ping,screen,send_input",
+                "--allow-requests=list,subscribe,ping,screen,send_input,create",
                 &format!("--expected-host-id={HOST}"),
             ]
         );
@@ -377,6 +431,35 @@ mod tests {
                 "--after=v1:file:16777232:4512:9001",
             ]
         );
+        assert_eq!(
+            run(&["/x/cherry", "host", "upload", "IMG 1234 (2).jpg"]),
+            ["host", "upload", "IMG 1234 (2).jpg"]
+        );
+        assert_eq!(
+            run(&["/x/cherry", "host", "file", SESSION, "~/shots/a b.png"]),
+            ["host", "file", SESSION, "~/shots/a b.png"]
+        );
+        for path in ["shots/a.png", "/x/../etc/passwd", "/a\nb.png"] {
+            assert!(
+                plan(Some(&quoted(&["cherry", "host", "file", SESSION, path]))).is_err(),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_upload_takes_only_a_plain_file_name() {
+        for words in [
+            &["cherry", "host", "upload"][..],
+            &["cherry", "host", "upload", "a.jpg", "b.jpg"],
+            &["cherry", "host", "upload", "../a.jpg"],
+            &["cherry", "host", "upload", ".ssh"],
+            &["cherry", "host", "upload", "-h"],
+            &["cherry", "host", "upload", "a$(id).jpg"],
+            &["cherry", "host", "upload", "a.jpg", "--host", "elsewhere"],
+        ] {
+            assert!(plan(Some(&quoted(words))).is_err(), "{words:?}");
+        }
     }
 
     #[test]

@@ -10,6 +10,7 @@ mod passthrough;
 mod resume;
 mod route;
 mod settle;
+mod shared;
 mod status;
 mod stderr_relay;
 mod sys;
@@ -17,6 +18,7 @@ mod timing;
 mod tracker;
 mod transcript;
 mod transport;
+mod upload;
 mod writer;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -219,6 +221,23 @@ enum Action {
         #[arg(long)]
         locate: bool,
     },
+    /// Keep the file on standard input, such as a photo attached to a reply
+    /// from Cherry for iOS, in a private folder of this user's cache where
+    /// agents can read it, and print its path as JSON (`{"path": "…"}`).
+    /// Uploads go after 7 days; files over 64 MiB are refused. Local only.
+    Upload {
+        /// The file's name; anything that would make it a path is replaced.
+        name: String,
+    },
+    /// Print a picture or PDF the agent a session runs showed its user:
+    /// one its conversation names (or an upload), for Cherry for iOS.
+    /// Local only; never starts a host.
+    #[command(hide = true)]
+    File {
+        id: String,
+        /// Absolute, or `~/…` under HOME.
+        path: String,
+    },
     /// The forced command of the keys Cherry adds for Cherry for iOS
     /// (`restrict,pty,command="… host mobile-gateway"`): runs the command
     /// sshd got (`SSH_ORIGINAL_COMMAND`) only when it is one Cherry for iOS
@@ -250,6 +269,8 @@ impl Action {
             | Action::Status { .. }
             | Action::Doctor
             | Action::Transcript { .. }
+            | Action::Upload { .. }
+            | Action::File { .. }
             | Action::MobileGateway
             | Action::Resume { .. } => Kind::Query,
             Action::Attach { .. } => Kind::Attach,
@@ -402,6 +423,12 @@ fn execute(cli: Cli, slot: &mut Option<Transport>, status: &mut StatusFile) -> R
     if let Action::Resume { file } = &cli.command {
         return resume::run(file);
     }
+    if let Action::Upload { name } = &cli.command {
+        if cli.host.is_some() {
+            bail!("upload is local only; run it on the machine that keeps the file");
+        }
+        return upload::run(name);
+    }
     if let Action::Start = cli.command {
         if cli.host.is_some() {
             bail!("start is local only; list, new, attach and control start the remote host when needed");
@@ -422,7 +449,7 @@ fn execute(cli: Cli, slot: &mut Option<Transport>, status: &mut StatusFile) -> R
         return diagnose::doctor(&transport::local_socket_path(cli.socket.as_deref())?);
     }
 
-    if let Action::Transcript { .. } = cli.command {
+    if let Action::Transcript { .. } | Action::File { .. } = cli.command {
         if cli.host.is_some() {
             bail!("transcript is local only; run it on the machine the agent runs on (ssh HOST cherry host transcript ID)");
         }
@@ -495,7 +522,11 @@ fn execute(cli: Cli, slot: &mut Option<Transport>, status: &mut StatusFile) -> R
     let transport = slot.as_mut().expect("connected");
 
     match cli.command {
-        Action::Start | Action::Doctor | Action::MobileGateway | Action::Resume { .. } => {
+        Action::Start
+        | Action::Doctor
+        | Action::MobileGateway
+        | Action::Resume { .. }
+        | Action::Upload { .. } => {
             unreachable!()
         }
         Action::Status { json } => diagnose::status(
@@ -568,6 +599,39 @@ fn execute(cli: Cli, slot: &mut Option<Transport>, status: &mut StatusFile) -> R
                 }
                 message => Err(unexpected("session list", message)),
             }
+        }
+        Action::File { id, path } => {
+            let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+            let full = match (path.strip_prefix("~/"), &home) {
+                (Some(rest), Some(home)) => format!("{}/{rest}", home.trim_end_matches('/')),
+                _ => path.clone(),
+            };
+            if !upload::is_upload(std::path::Path::new(&full)) {
+                transport.send(&ClientMessage::List)?;
+                let sessions = match transport.receive(RPC_TIMEOUT)? {
+                    ServerMessage::Sessions { sessions, .. } => sessions,
+                    message => return Err(unexpected("session list", message)),
+                };
+                let Some(session) = sessions.iter().find(|session| session.id == id) else {
+                    bail!("no session {id}");
+                };
+                let located = transcript::locate(
+                    session,
+                    &transcript::processes()?,
+                    &transcript::Dirs::from_environment()?,
+                )?;
+                let read = transcript::read(located, None, transcript::MAX_LIMIT)?;
+                let reported = session.pwd.as_deref().and_then(shared::reported_dir);
+                let dirs: Vec<&str> = [Some(session.cwd.as_str()), reported.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if !shared::named(&read.entries, &full, &dirs, home.as_deref()) {
+                    bail!("the session's conversation does not name {path}");
+                }
+            }
+            shared::print(&shared::read(std::path::Path::new(&full))?)?;
+            Ok(0)
         }
         Action::Transcript {
             id,

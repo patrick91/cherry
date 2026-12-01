@@ -197,6 +197,9 @@ public enum CherryControlRequest: Codable, Equatable, Sendable {
     /// Adds a folder of a device (or This Mac) as a project, making it
     /// first when asked, and opens it.
     case addProject(AddProjectRequest)
+    /// Shows files of the caller's Mac to the user in Quick View: a toast
+    /// in the caller's window that opens them, or the panel at once.
+    case previewFiles(PreviewFilesRequest)
 }
 
 public struct ScopedControlRequest: Codable, Equatable, Sendable {
@@ -734,6 +737,7 @@ public enum CherryControlResult: Codable, Equatable, Sendable {
     case runCommand(RunCommandResult)
     case listDevices(ListDevicesResult)
     case addProject(AddProjectResult)
+    case previewFiles(PreviewFilesResult)
 }
 
 public struct CherryControlError: Codable, Equatable, Error, Sendable {
@@ -814,9 +818,14 @@ public struct ListTerminalsResult: Codable, Equatable, Sendable {
 
 public struct OpenProjectRequest: Codable, Equatable, Sendable {
     public let projectRoot: String
+    /// Bring the window forward and make it key. nil or false: a window
+    /// that is open stays where it is, and one that opens goes behind the
+    /// window the user is in, so an agent never takes the keyboard.
+    public let focus: Bool?
 
-    public init(projectRoot: String) {
+    public init(projectRoot: String, focus: Bool? = nil) {
         self.projectRoot = projectRoot
+        self.focus = focus
     }
 }
 
@@ -847,6 +856,10 @@ extension CodingUserInfoKey {
     /// results), not the control wire: fields the wire keeps only for older
     /// helpers stay out of it.
     public static let cherryAgentFacingOutput = CodingUserInfoKey(rawValue: "cherry.agentFacingOutput")!
+    /// True on an encoder that writes its keys in snake case (the text of a
+    /// tool's result), where a key snake case would mangle is written so it
+    /// converts as agents expect (`SubscriptionInfo.processIDs`).
+    public static let cherrySnakeCaseKeys = CodingUserInfoKey(rawValue: "cherry.snakeCaseKeys")!
 }
 
 /// A project's optional features. The wire still carries `notesEnabled`,
@@ -1011,12 +1024,15 @@ public struct AddProjectRequest: Codable, Equatable, Sendable {
     public let create: Bool?
     /// Open its window (default true).
     public let open: Bool?
+    /// Bring its window forward (`OpenProjectRequest.focus`).
+    public let focus: Bool?
 
-    public init(path: String, device: String? = nil, create: Bool? = nil, open: Bool? = nil) {
+    public init(path: String, device: String? = nil, create: Bool? = nil, open: Bool? = nil, focus: Bool? = nil) {
         self.path = path
         self.device = device
         self.create = create
         self.open = open
+        self.focus = focus
     }
 }
 
@@ -1037,6 +1053,53 @@ public struct AddProjectResult: Codable, Equatable, Sendable {
         self.path = path
         self.created = created
         self.alreadyAdded = alreadyAdded
+        self.opened = opened
+    }
+}
+
+public struct PreviewFilesRequest: Codable, Equatable, Sendable {
+    /// Paths on the caller's Mac: absolute, `~/…`, or relative to the
+    /// caller's tab (its directory, then its project); `path:LINE` opens a
+    /// text file at that line.
+    public let paths: [String]
+    /// A line the toast shows under who shared them.
+    public let message: String?
+    /// Open Quick View at once instead of offering it in a toast.
+    public let open: Bool?
+
+    public init(paths: [String], message: String? = nil, open: Bool? = nil) {
+        self.paths = paths
+        self.message = message
+        self.open = open
+    }
+}
+
+public struct PreviewFilesResult: Codable, Equatable, Sendable {
+    public struct File: Codable, Equatable, Sendable {
+        /// The path as it was asked for.
+        public let path: String
+        /// Where it was found (absolute, on `machine`); nil when it was not.
+        public let foundPath: String?
+        /// `file` or `folder`; nil when it was not found.
+        public let kind: String?
+
+        public init(path: String, foundPath: String?, kind: String?) {
+            self.path = path
+            self.foundPath = foundPath
+            self.kind = kind
+        }
+    }
+
+    /// Each path, in order.
+    public let files: [File]
+    /// The Mac the files are on ("This Mac", or a device's name).
+    public let machine: String
+    /// The panel opened; false: a toast in the caller's window offers it.
+    public let opened: Bool
+
+    public init(files: [File], machine: String, opened: Bool) {
+        self.files = files
+        self.machine = machine
         self.opened = opened
     }
 }
@@ -1508,13 +1571,24 @@ public struct AnswerPromptResult: Codable, Equatable, Sendable {
     public let answered: AgentPromptOption
     public let sentBytes: Int
     public let output: TerminalOutputResult?
+    /// The subscription that wakes the caller when the agent's turn ends
+    /// (`SendProcessInputResult.replyWatchSubscriptionID`).
+    public let replyWatchSubscriptionID: String?
 
-    public init(processID: String, prompt: AgentPromptInfo, answered: AgentPromptOption, sentBytes: Int, output: TerminalOutputResult?) {
+    public init(
+        processID: String,
+        prompt: AgentPromptInfo,
+        answered: AgentPromptOption,
+        sentBytes: Int,
+        output: TerminalOutputResult?,
+        replyWatchSubscriptionID: String? = nil
+    ) {
         self.processID = processID
         self.prompt = prompt
         self.answered = answered
         self.sentBytes = sentBytes
         self.output = output
+        self.replyWatchSubscriptionID = replyWatchSubscriptionID
     }
 }
 
@@ -1619,11 +1693,18 @@ public struct SendProcessInputResult: Codable, Equatable, Sendable {
     public let processID: String
     public let sentBytes: Int
     public let output: TerminalOutputResult?
+    /// The subscription that wakes the caller when the turn its message
+    /// started ends: a reply watch (`SubscriptionInfo.reply`), made when an
+    /// agent tab Cherry confirmed is the caller submitted a message to
+    /// another agent. A wait of the caller's that sees the turn end
+    /// removes it.
+    public let replyWatchSubscriptionID: String?
 
-    public init(processID: String, sentBytes: Int, output: TerminalOutputResult?) {
+    public init(processID: String, sentBytes: Int, output: TerminalOutputResult?, replyWatchSubscriptionID: String? = nil) {
         self.processID = processID
         self.sentBytes = sentBytes
         self.output = output
+        self.replyWatchSubscriptionID = replyWatchSubscriptionID
     }
 }
 
@@ -2183,6 +2264,9 @@ public struct SubscriptionInfo: Codable, Equatable, Sendable {
     public let cursor: Int
     /// Events not read yet.
     public let pendingEvents: Int
+    /// A reply watch: Cherry made it when the subscriber messaged the
+    /// process, and it ends with that turn (true; absent otherwise).
+    public let reply: Bool?
 
     public init(
         subscriptionID: String,
@@ -2195,7 +2279,8 @@ public struct SubscriptionInfo: Codable, Equatable, Sendable {
         wakeUnavailableReason: String?,
         createdAt: Date,
         cursor: Int,
-        pendingEvents: Int
+        pendingEvents: Int,
+        reply: Bool? = nil
     ) {
         self.subscriptionID = subscriptionID
         self.subscriberProcessID = subscriberProcessID
@@ -2208,6 +2293,40 @@ public struct SubscriptionInfo: Codable, Equatable, Sendable {
         self.createdAt = createdAt
         self.cursor = cursor
         self.pendingEvents = pendingEvents
+        self.reply = reply
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case subscriptionID, subscriberProcessID, processIDs, subAgents, events, outputPattern
+        case wake, wakeUnavailableReason, createdAt, cursor, pendingEvents, reply
+    }
+
+    /// `processIDs` for snake case (`cherrySnakeCaseKeys`): it would make
+    /// `processIDs` `process_i_ds`, where `subscribe` takes `process_ids`.
+    /// The wire and structured content keep `processIDs`.
+    private enum SnakeCaseKeys: String, CodingKey {
+        case processIDs = "processIds"
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(subscriptionID, forKey: .subscriptionID)
+        try container.encodeIfPresent(subscriberProcessID, forKey: .subscriberProcessID)
+        if encoder.userInfo[.cherrySnakeCaseKeys] as? Bool == true {
+            var snakeCase = encoder.container(keyedBy: SnakeCaseKeys.self)
+            try snakeCase.encode(processIDs, forKey: .processIDs)
+        } else {
+            try container.encode(processIDs, forKey: .processIDs)
+        }
+        try container.encode(subAgents, forKey: .subAgents)
+        try container.encode(events, forKey: .events)
+        try container.encodeIfPresent(outputPattern, forKey: .outputPattern)
+        try container.encode(wake, forKey: .wake)
+        try container.encodeIfPresent(wakeUnavailableReason, forKey: .wakeUnavailableReason)
+        try container.encode(createdAt, forKey: .createdAt)
+        try container.encode(cursor, forKey: .cursor)
+        try container.encode(pendingEvents, forKey: .pendingEvents)
+        try container.encodeIfPresent(reply, forKey: .reply)
     }
 }
 

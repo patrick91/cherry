@@ -65,7 +65,7 @@ struct RootView: View {
         let mac = DemoMac.endpoint.id
         await model.waitUntilListed(mac)
         switch screen {
-        case .inbox:
+        case .inbox, .newSession:
             path = []
         case .macs:
             path = [.macs]

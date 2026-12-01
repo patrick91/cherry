@@ -94,6 +94,47 @@ extension Notification.Name {
     static let terminalSettingsDidChange = Notification.Name("Cherry.terminalSettingsDidChange")
 }
 
+/// What a worker (an agent tab nested under the agent that runs it, its
+/// orchestrator) tells you through notifications (Settings › Notifications
+/// › Workers): its orchestrator hears when it finishes or needs something,
+/// so a notification of its own is usually a second one. The sidebar marks
+/// its row either way, and a worker the orchestrator no longer runs (its
+/// tab closed: the worker is top-level again) notifies as any tab.
+enum WorkerNotifications: String, CaseIterable, Identifiable, Sendable {
+    /// None: no program status notification, no OSC 9/777 notification.
+    case never
+    /// Only when its program blocks on you (program status `blocked`:
+    /// permission, a question, a sign-in), which its orchestrator may not
+    /// be able to answer.
+    case needsYou
+    /// As any tab.
+    case always
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .never: "Never"
+        case .needsYou: "When they need you"
+        case .always: "Always"
+        }
+    }
+
+    /// Whether a worker's program status notification goes out.
+    func allows(_ status: ProgramStatus) -> Bool {
+        switch self {
+        case .never: false
+        case .needsYou: status.state == .blocked
+        case .always: true
+        }
+    }
+
+    /// Whether a worker's own notification (OSC 9/777) goes out and marks
+    /// its row: it says nothing Cherry can tell needs you, so only with
+    /// `always`.
+    var allowsTerminalNotifications: Bool { self == .always }
+}
+
 /// What quitting Cherry or closing a project window does with the local
 /// sessions still running there (Settings › Sessions). "Don't ask again" in
 /// that question stores the answer here.
@@ -193,6 +234,18 @@ struct SessionBackendPolicy {
     /// test's workspace, `.native`, a device's window) starts every agent
     /// as its command says, and asks no CLI its version.
     var agentLaunch: AgentLaunchContext?
+    /// How Cherry asks which conversation an agent tab's CLI has, which a
+    /// tab the system ended resumes (`AgentConversationLocator`: This Mac's
+    /// `cherry`, or a device's over its ssh). Only the app's windows have
+    /// it; nil (a test's workspace, `.native`) asks nothing, and Restart
+    /// starts a new conversation.
+    var agentConversations: AgentConversationLocator?
+    /// The resume rules a tab the system ended runs its program's reported
+    /// command by without asking (`ProgramResumeRules`, Settings › Sessions
+    /// › Resume Programs). Only the app's This Mac windows have them; nil
+    /// (a test's workspace, `.native`, a device's window) resumes nothing
+    /// by itself, and the tab says Resume.
+    var programResumeRules: (@MainActor () -> ProgramResumeRules)?
 
     static let native = SessionBackendPolicy(settings: { .native })
 
@@ -203,7 +256,9 @@ struct SessionBackendPolicy {
         sessionDetached: { ProjectWindowRegistry.shared.backgroundSessionsNotice?.noteTold([$0]) },
         hostReconnects: .shared,
         windowGridWait: .standard,
-        agentLaunch: .app
+        agentLaunch: .app,
+        agentConversations: .thisMac,
+        programResumeRules: { TerminalSettings.shared.programResumeRules }
     )
 
     /// Whether new local tabs should be persistent sessions (the setting;
@@ -217,11 +272,13 @@ struct SessionBackendPolicy {
     /// A device's window (docs/specs/remote-devices.md): its tabs run on
     /// another Mac's host, `localSessions`. `windowGridWait`: the app's
     /// device windows wait as This Mac's do (`.standard`).
+    /// `agentConversations`: the app's (`AgentConversationLocator.device(_:)`).
     static func remote(
         _ hosting: PersistentHostSessions,
         settings: @escaping @MainActor () -> SessionPersistenceSettings = { TerminalSettings.shared.sessionPersistenceSettings },
         hostReconnects: HostedReconnects? = .shared,
-        windowGridWait: TerminalWindowGridWait? = nil
+        windowGridWait: TerminalWindowGridWait? = nil,
+        agentConversations: AgentConversationLocator? = nil
     ) -> SessionBackendPolicy {
         precondition(!hosting.profile.allowsNativeFallback, "a device's hosting never falls back to native tabs")
         return SessionBackendPolicy(
@@ -229,7 +286,8 @@ struct SessionBackendPolicy {
             localSessions: hosting,
             rememberLocalSessionsOnQuit: { TerminalSettings.shared.localSessionsOnQuit = $0 },
             hostReconnects: hostReconnects,
-            windowGridWait: windowGridWait
+            windowGridWait: windowGridWait,
+            agentConversations: agentConversations
         )
     }
 
@@ -374,12 +432,26 @@ final class TerminalSettings: ObservableObject {
         didSet { save(cursorBlink, for: .cursorBlink) }
     }
 
+    /// A ⌘-click on a file path in a terminal previews the file in Quick
+    /// View (`QuickViewOpening`), on This Mac or the Mac the tab runs on;
+    /// off, This Mac's files open in their app as Ghostty would open them.
+    @Published var quickViewFiles: Bool {
+        didSet { save(quickViewFiles, for: .quickViewFiles) }
+    }
+
     @Published var minimumContrast: Double {
         didSet { save(minimumContrast, for: .minimumContrast) }
     }
 
     @Published var sidebarBackgroundDepth: Double {
         didSet { save(sidebarBackgroundDepth, for: .sidebarBackgroundDepth) }
+    }
+
+    /// Holding ⌘ alone in a window whose sidebar is hidden shows the
+    /// floating sidebar, with its ⌘1…9 hints, until ⌘ is released
+    /// (`AppShortcutMonitor`'s sidebar peek).
+    @Published var peekSidebarOnCommandHold: Bool {
+        didSet { save(peekSidebarOnCommandHold, for: .peekSidebarOnCommandHold) }
     }
 
     @Published var sidebarTerminalPathDisplayMode: SidebarTerminalPathDisplayMode {
@@ -422,6 +494,37 @@ final class TerminalSettings: ObservableObject {
         didSet { save(closeTabsOnCleanExit, for: .closeTabsOnCleanExit) }
     }
 
+    /// A tab the system ended (a restart or log out of the Mac, a lost
+    /// holder) runs the command its program reported (OSC 7577) by itself
+    /// when a resume rule trusts it (`ProgramResumeRules`), and an agent's
+    /// conversation while its CLI's built-in rule is on; else it says
+    /// Resume.
+    @Published var resumePrograms: Bool {
+        didSet { save(resumePrograms, for: .resumePrograms) }
+    }
+
+    /// The built-in resume rules turned off and the user's own
+    /// (`ProgramResumeRuleSettings`), saved as JSON at
+    /// `resumeRulesKey`. Not a `Setting`: it has no row of its own to
+    /// reset.
+    @Published var resumeRules: ProgramResumeRuleSettings {
+        didSet {
+            guard resumeRules != oldValue else { return }
+            if resumeRules == ProgramResumeRuleSettings() {
+                defaults.removeObject(forKey: Self.resumeRulesKey)
+            } else if let data = try? JSONEncoder().encode(resumeRules) {
+                defaults.set(String(decoding: data, as: UTF8.self), forKey: Self.resumeRulesKey)
+            }
+        }
+    }
+
+    static let resumeRulesKey = "sessions.resume.rules"
+
+    /// The resume rules in force: none while `resumePrograms` is off.
+    var programResumeRules: ProgramResumeRules {
+        resumeRules.rules(automatic: resumePrograms)
+    }
+
     /// When Cherry opens, say once which sessions of closed windows or tabs
     /// are still at work in the background, other than those the user kept
     /// running on purpose (`BackgroundSessionsNotice`).
@@ -446,6 +549,12 @@ final class TerminalSettings: ObservableObject {
     /// their notifications whatever it says.
     @Published var terminalBell: TerminalBell {
         didSet { save(terminalBell.rawValue, for: .terminalBell) }
+    }
+
+    /// What workers' notifications say (`WorkerNotifications`): read by a
+    /// nested agent tab as it would post one (`TerminalSession`).
+    @Published var workerNotifications: WorkerNotifications {
+        didSet { save(workerNotifications.rawValue, for: .workerNotifications) }
     }
 
     var sessionPersistenceSettings: SessionPersistenceSettings {
@@ -479,10 +588,12 @@ final class TerminalSettings: ObservableObject {
         }
         fontSize = stored(.fontSize) as? Double ?? Defaults.fontSize
         cursorBlink = stored(.cursorBlink) as? Bool ?? Defaults.cursorBlink
+        quickViewFiles = stored(.quickViewFiles) as? Bool ?? Defaults.quickViewFiles
         minimumContrast = stored(.minimumContrast) as? Double ?? Defaults.minimumContrast
         sidebarBackgroundDepth = stored(.sidebarBackgroundDepth) as? Double ?? Defaults.sidebarBackgroundDepth
         sidebarTerminalPathDisplayMode = (stored(.sidebarTerminalPathDisplayMode) as? String)
             .flatMap(SidebarTerminalPathDisplayMode.init(rawValue:)) ?? Defaults.sidebarTerminalPathDisplayMode
+        peekSidebarOnCommandHold = stored(.peekSidebarOnCommandHold) as? Bool ?? Defaults.peekSidebarOnCommandHold
         projectColorDisplayMode = (stored(.projectColorDisplayMode) as? String)
             .flatMap(ProjectColorDisplayMode.init(rawValue:)) ?? Defaults.projectColorDisplayMode
         appearance = (stored(.appearance) as? String)
@@ -495,6 +606,10 @@ final class TerminalSettings: ObservableObject {
         localSessionsOnQuit = (stored(.localSessionsOnQuit) as? String)
             .flatMap(LocalSessionsOnQuit.init(rawValue:)) ?? Defaults.sessions.localSessionsOnQuit
         closeTabsOnCleanExit = stored(.closeTabsOnCleanExit) as? Bool ?? Defaults.sessions.closeTabsOnCleanExit
+        resumePrograms = stored(.resumePrograms) as? Bool ?? Defaults.resumePrograms
+        resumeRules = (defaults.string(forKey: Self.resumeRulesKey)).flatMap {
+            try? JSONDecoder().decode(ProgramResumeRuleSettings.self, from: Data($0.utf8))
+        } ?? ProgramResumeRuleSettings()
         noticeBackgroundSessionsAtLaunch = stored(.noticeBackgroundSessionsAtLaunch) as? Bool
             ?? Defaults.noticeBackgroundSessionsAtLaunch
         notifyWhenBackgroundProgramNeedsInput = stored(.notifyWhenBackgroundProgramNeedsInput) as? Bool
@@ -502,6 +617,8 @@ final class TerminalSettings: ObservableObject {
         notifyWhenBackgroundProgramFinishes = stored(.notifyWhenBackgroundProgramFinishes) as? Bool
             ?? Defaults.notifyWhenBackgroundProgramFinishes
         terminalBell = (stored(.terminalBell) as? String).flatMap(TerminalBell.init(rawValue:)) ?? Defaults.terminalBell
+        workerNotifications = (stored(.workerNotifications) as? String)
+            .flatMap(WorkerNotifications.init(rawValue:)) ?? Defaults.workerNotifications
     }
 
     func toggleLightDarkAppearance(currentColorScheme: ColorScheme) {
@@ -1004,9 +1121,12 @@ final class TerminalSettings: ObservableObject {
     private enum Defaults {
         static let fontSize = 14.0
         static let cursorBlink = true
+        static let quickViewFiles = true
+        static let resumePrograms = true
         static let minimumContrast = 1.15
         static let sidebarBackgroundDepth = 0.08
         static let sidebarTerminalPathDisplayMode = SidebarTerminalPathDisplayMode.repoFocused
+        static let peekSidebarOnCommandHold = true
         static let projectColorDisplayMode = ProjectColorDisplayMode.accent
         static let appearance = CherryAppearancePreference.system
         static let lightTerminalThemeName = "Alabaster"
@@ -1017,6 +1137,7 @@ final class TerminalSettings: ObservableObject {
         static let notifyWhenBackgroundProgramNeedsInput = true
         static let notifyWhenBackgroundProgramFinishes = false
         static let terminalBell = TerminalBell.beep
+        static let workerNotifications = WorkerNotifications.never
     }
 
     /// The terminal theme `colorScheme` shows: the light one in light mode,
@@ -1047,18 +1168,22 @@ extension TerminalSettings {
         case sidebarTerminalPathDisplayMode = "sidebar.terminalPathDisplayMode"
         case projectColorDisplayMode = "sidebar.projectColorDisplayMode"
         case sidebarBackgroundDepth = "sidebar.backgroundDepth"
+        case peekSidebarOnCommandHold = "sidebar.peekOnCommandHold"
         case lightTerminalThemeName = "terminal.theme.light"
         case darkTerminalThemeName = "terminal.theme.dark"
         case minimumContrast = "terminal.minimumContrast"
         case fontSize = "terminal.fontSize"
         case cursorBlink = "terminal.cursorBlink"
+        case quickViewFiles = "terminal.quickViewFiles"
         case notifyWhenBackgroundProgramNeedsInput = "sessions.background.notifyNeedsInput"
         case notifyWhenBackgroundProgramFinishes = "sessions.background.notifyFinished"
         case noticeBackgroundSessionsAtLaunch = "sessions.backgroundNoticeAtLaunch"
         case terminalBell = "terminal.bell"
+        case workerNotifications = "notifications.workers"
         case persistLocalSessions = "sessions.persistLocal"
         case localSessionsOnQuit = "sessions.onQuit"
         case closeTabsOnCleanExit = "sessions.closeTabOnExit"
+        case resumePrograms = "sessions.resume.automatic"
         case defaultEditorID = "editor.default"
 
         /// Its row's title, as a page's Reset… lists it.
@@ -1068,18 +1193,22 @@ extension TerminalSettings {
             case .sidebarTerminalPathDisplayMode: "Paths in the sidebar"
             case .projectColorDisplayMode: "Project colors"
             case .sidebarBackgroundDepth: "Sidebar contrast"
+            case .peekSidebarOnCommandHold: "Show a hidden sidebar while ⌘ is held"
             case .lightTerminalThemeName: "Light Mode theme"
             case .darkTerminalThemeName: "Dark Mode theme"
             case .minimumContrast: "Minimum contrast"
             case .fontSize: "Font size"
             case .cursorBlink: "Blink cursor"
+            case .quickViewFiles: "Quick View files on ⌘-click"
             case .notifyWhenBackgroundProgramNeedsInput: "Notify me when a background program needs me"
             case .notifyWhenBackgroundProgramFinishes: "Notify me when a background program finishes"
             case .noticeBackgroundSessionsAtLaunch: "Tell me about background sessions when Cherry opens"
             case .terminalBell: "Bell"
+            case .workerNotifications: "Notify me about workers"
             case .persistLocalSessions: "Run local terminals as persistent sessions"
             case .localSessionsOnQuit: "When quitting or closing a window"
             case .closeTabsOnCleanExit: "Close a tab when its shell exits"
+            case .resumePrograms: "Resume programs after a restart"
             case .defaultEditorID: "Default editor"
             }
         }
@@ -1093,9 +1222,9 @@ extension TerminalSettings {
                  .cursorBlink:
                 true
             case .sidebarTerminalPathDisplayMode, .projectColorDisplayMode, .sidebarBackgroundDepth,
-                 .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
-                 .noticeBackgroundSessionsAtLaunch, .terminalBell, .persistLocalSessions, .localSessionsOnQuit,
-                 .closeTabsOnCleanExit, .defaultEditorID:
+                 .peekSidebarOnCommandHold, .quickViewFiles, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
+                 .noticeBackgroundSessionsAtLaunch, .terminalBell, .workerNotifications, .persistLocalSessions,
+                 .localSessionsOnQuit, .closeTabsOnCleanExit, .resumePrograms, .defaultEditorID:
                 false
             }
         }
@@ -1103,20 +1232,23 @@ extension TerminalSettings {
         /// What Reset Interface… resets, in the page's order.
         static let interfacePage: [Setting] = [
             .appearance, .sidebarTerminalPathDisplayMode, .projectColorDisplayMode, .sidebarBackgroundDepth,
+            .peekSidebarOnCommandHold,
         ]
         /// What Reset Themes… resets.
         static let themesPage: [Setting] = [.lightTerminalThemeName, .darkTerminalThemeName, .minimumContrast]
         /// What Reset Terminal… resets. Values from the user's Ghostty
         /// config are not settings: they stay.
-        static let terminalPage: [Setting] = [.fontSize, .cursorBlink]
+        static let terminalPage: [Setting] = [.fontSize, .cursorBlink, .quickViewFiles]
         /// What Reset Notifications… resets.
         static let notificationsPage: [Setting] = [
             .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
-            .noticeBackgroundSessionsAtLaunch, .terminalBell,
+            .noticeBackgroundSessionsAtLaunch, .workerNotifications, .terminalBell,
         ]
         /// The Sessions page's settings, for their badges: it has no page
         /// reset.
-        static let sessionsPage: [Setting] = [.persistLocalSessions, .localSessionsOnQuit, .closeTabsOnCleanExit]
+        static let sessionsPage: [Setting] = [
+            .persistLocalSessions, .localSessionsOnQuit, .closeTabsOnCleanExit, .resumePrograms,
+        ]
 
         /// Whether `object`, as the defaults or a launch argument hold it,
         /// reads as one of this setting's values (`init` reads it so): a
@@ -1126,8 +1258,8 @@ extension TerminalSettings {
             switch self {
             case .fontSize, .minimumContrast, .sidebarBackgroundDepth:
                 object is Double
-            case .cursorBlink, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
-                 .noticeBackgroundSessionsAtLaunch, .persistLocalSessions, .closeTabsOnCleanExit:
+            case .cursorBlink, .quickViewFiles, .peekSidebarOnCommandHold, .notifyWhenBackgroundProgramNeedsInput, .notifyWhenBackgroundProgramFinishes,
+                 .noticeBackgroundSessionsAtLaunch, .persistLocalSessions, .closeTabsOnCleanExit, .resumePrograms:
                 object is Bool
             case .lightTerminalThemeName, .darkTerminalThemeName, .defaultEditorID:
                 object is String
@@ -1141,6 +1273,8 @@ extension TerminalSettings {
                 (object as? String).flatMap(LocalSessionsOnQuit.init(rawValue:)) != nil
             case .terminalBell:
                 (object as? String).flatMap(TerminalBell.init(rawValue:)) != nil
+            case .workerNotifications:
+                (object as? String).flatMap(WorkerNotifications.init(rawValue:)) != nil
             }
         }
     }
@@ -1173,11 +1307,13 @@ extension TerminalSettings {
         case .sidebarTerminalPathDisplayMode: sidebarTerminalPathDisplayMode == Defaults.sidebarTerminalPathDisplayMode
         case .projectColorDisplayMode: projectColorDisplayMode == Defaults.projectColorDisplayMode
         case .sidebarBackgroundDepth: abs(sidebarBackgroundDepth - Defaults.sidebarBackgroundDepth) < 0.005
+        case .peekSidebarOnCommandHold: peekSidebarOnCommandHold == Defaults.peekSidebarOnCommandHold
         case .lightTerminalThemeName: lightTerminalThemeName == Defaults.lightTerminalThemeName
         case .darkTerminalThemeName: darkTerminalThemeName == Defaults.darkTerminalThemeName
         case .minimumContrast: abs(minimumContrast - Defaults.minimumContrast) < 0.025
         case .fontSize: abs(fontSize - Defaults.fontSize) < 0.5
         case .cursorBlink: cursorBlink == Defaults.cursorBlink
+        case .quickViewFiles: quickViewFiles == Defaults.quickViewFiles
         case .notifyWhenBackgroundProgramNeedsInput:
             notifyWhenBackgroundProgramNeedsInput == Defaults.notifyWhenBackgroundProgramNeedsInput
         case .notifyWhenBackgroundProgramFinishes:
@@ -1185,9 +1321,11 @@ extension TerminalSettings {
         case .noticeBackgroundSessionsAtLaunch:
             noticeBackgroundSessionsAtLaunch == Defaults.noticeBackgroundSessionsAtLaunch
         case .terminalBell: terminalBell == Defaults.terminalBell
+        case .workerNotifications: workerNotifications == Defaults.workerNotifications
         case .persistLocalSessions: persistLocalSessions == Defaults.sessions.persistLocalSessions
         case .localSessionsOnQuit: localSessionsOnQuit == Defaults.sessions.localSessionsOnQuit
         case .closeTabsOnCleanExit: closeTabsOnCleanExit == Defaults.sessions.closeTabsOnCleanExit
+        case .resumePrograms: resumePrograms == Defaults.resumePrograms
         case .defaultEditorID: defaultEditorID == Defaults.defaultEditorID
         }
     }
@@ -1241,11 +1379,13 @@ extension TerminalSettings {
             assign(\.sidebarTerminalPathDisplayMode, Defaults.sidebarTerminalPathDisplayMode)
         case .projectColorDisplayMode: assign(\.projectColorDisplayMode, Defaults.projectColorDisplayMode)
         case .sidebarBackgroundDepth: assign(\.sidebarBackgroundDepth, Defaults.sidebarBackgroundDepth)
+        case .peekSidebarOnCommandHold: assign(\.peekSidebarOnCommandHold, Defaults.peekSidebarOnCommandHold)
         case .lightTerminalThemeName: assign(\.lightTerminalThemeName, Defaults.lightTerminalThemeName)
         case .darkTerminalThemeName: assign(\.darkTerminalThemeName, Defaults.darkTerminalThemeName)
         case .minimumContrast: assign(\.minimumContrast, Defaults.minimumContrast)
         case .fontSize: assign(\.fontSize, Defaults.fontSize)
         case .cursorBlink: assign(\.cursorBlink, Defaults.cursorBlink)
+        case .quickViewFiles: assign(\.quickViewFiles, Defaults.quickViewFiles)
         case .notifyWhenBackgroundProgramNeedsInput:
             assign(\.notifyWhenBackgroundProgramNeedsInput, Defaults.notifyWhenBackgroundProgramNeedsInput)
         case .notifyWhenBackgroundProgramFinishes:
@@ -1253,9 +1393,11 @@ extension TerminalSettings {
         case .noticeBackgroundSessionsAtLaunch:
             assign(\.noticeBackgroundSessionsAtLaunch, Defaults.noticeBackgroundSessionsAtLaunch)
         case .terminalBell: assign(\.terminalBell, Defaults.terminalBell)
+        case .workerNotifications: assign(\.workerNotifications, Defaults.workerNotifications)
         case .persistLocalSessions: assign(\.persistLocalSessions, Defaults.sessions.persistLocalSessions)
         case .localSessionsOnQuit: assign(\.localSessionsOnQuit, Defaults.sessions.localSessionsOnQuit)
         case .closeTabsOnCleanExit: assign(\.closeTabsOnCleanExit, Defaults.sessions.closeTabsOnCleanExit)
+        case .resumePrograms: assign(\.resumePrograms, Defaults.resumePrograms)
         case .defaultEditorID: assign(\.defaultEditorID, Defaults.defaultEditorID)
         }
     }
@@ -1277,11 +1419,17 @@ extension TerminalSettings {
         case .projectColorDisplayMode: (projectColorDisplayMode.label, Defaults.projectColorDisplayMode.label)
         case .sidebarBackgroundDepth:
             (Self.percentText(sidebarBackgroundDepth), Self.percentText(Defaults.sidebarBackgroundDepth))
+        case .peekSidebarOnCommandHold:
+            (
+                SettingSource.onOff(peekSidebarOnCommandHold),
+                SettingSource.onOff(Defaults.peekSidebarOnCommandHold)
+            )
         case .lightTerminalThemeName: (lightTerminalThemeName, Defaults.lightTerminalThemeName)
         case .darkTerminalThemeName: (darkTerminalThemeName, Defaults.darkTerminalThemeName)
         case .minimumContrast: (Self.ratioText(minimumContrast), Self.ratioText(Defaults.minimumContrast))
         case .fontSize: (Self.pointText(fontSize), Self.pointText(Defaults.fontSize))
         case .cursorBlink: (SettingSource.onOff(cursorBlink), SettingSource.onOff(Defaults.cursorBlink))
+        case .quickViewFiles: (SettingSource.onOff(quickViewFiles), SettingSource.onOff(Defaults.quickViewFiles))
         case .notifyWhenBackgroundProgramNeedsInput:
             (
                 SettingSource.onOff(notifyWhenBackgroundProgramNeedsInput),
@@ -1298,11 +1446,13 @@ extension TerminalSettings {
                 SettingSource.onOff(Defaults.noticeBackgroundSessionsAtLaunch)
             )
         case .terminalBell: (terminalBell.label, Defaults.terminalBell.label)
+        case .workerNotifications: (workerNotifications.label, Defaults.workerNotifications.label)
         case .persistLocalSessions:
             (SettingSource.onOff(persistLocalSessions), SettingSource.onOff(Defaults.sessions.persistLocalSessions))
         case .localSessionsOnQuit: (localSessionsOnQuit.label, Defaults.sessions.localSessionsOnQuit.label)
         case .closeTabsOnCleanExit:
             (SettingSource.onOff(closeTabsOnCleanExit), SettingSource.onOff(Defaults.sessions.closeTabsOnCleanExit))
+        case .resumePrograms: (SettingSource.onOff(resumePrograms), SettingSource.onOff(Defaults.resumePrograms))
         case .defaultEditorID: (Self.editorText(defaultEditorID), Self.editorText(Defaults.defaultEditorID))
         }
     }

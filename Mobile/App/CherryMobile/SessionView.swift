@@ -18,34 +18,50 @@ struct SessionView: View {
     /// Why the last reply or key didn't reach the session, shown above the
     /// composer.
     @State private var sendProblem: String?
+    /// Replies sent that the conversation doesn't show yet.
+    @State private var pending: [PendingReply] = []
+    /// The floating composer's height, which the content keeps clear of.
+    @State private var composerHeight: CGFloat = 0
 
     var body: some View {
-        VStack(spacing: 0) {
-            if showsConversation {
-                ConversationView(
-                    key: key,
-                    project: session?.directory,
-                    working: session?.attention == .working ? (session?.detail ?? "") : nil,
-                    reconnecting: reconnecting,
-                    question: menu,
-                    endRequests: endRequests
-                ) { keys in
-                    await send(keys)
-                } showScreen: {
-                    showsScreen = true
+        // The composer floats over the end of the content, which runs
+        // behind it to the screen's edge (patrick91/duck's chat); the
+        // keyboard still lifts both.
+        ZStack(alignment: .bottom) {
+            Group {
+                if showsConversation {
+                    ConversationView(
+                        key: key,
+                        project: session?.directory,
+                        working: session?.attention == .working ? (session?.detail ?? "") : nil,
+                        reconnecting: reconnecting,
+                        question: menu,
+                        endRequests: endRequests,
+                        pending: $pending,
+                        bottomInset: composerHeight
+                    ) { keys in
+                        await send(keys)
+                    } showScreen: {
+                        showsScreen = true
+                    }
+                } else {
+                    ScreenTextView(screen: screen, problem: reconnecting ?? problem, wraps: !isAgent && wrapsLines)
+                        .safeAreaPadding(.bottom, composerHeight)
                 }
-            } else {
-                ScreenTextView(screen: screen, problem: reconnecting ?? problem, wraps: !isAgent && wrapsLines)
             }
+            .ignoresSafeArea(.container, edges: .bottom)
             Composer(
                 menu: showsConversation ? nil : menu,
                 isRunning: session?.isRunning ?? true,
-                problem: sendProblem
+                problem: sendProblem,
+                takesAttachments: isAgent,
+                initialAttachments: model.launch.demoAttachment ? [PickedAttachment.demo()] : []
             ) { keys in
                 await send(keys)
-            } submit: { text in
-                await submit(text)
+            } submit: { text, attachments in
+                await submit(text, attachments: attachments)
             }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
         }
         .navigationTitle(session?.title ?? "Session")
         .navigationBarTitleDisplayMode(.inline)
@@ -146,16 +162,22 @@ struct SessionView: View {
         }
     }
 
-    /// Sends a reply and goes to the conversation's end; false when it
-    /// didn't reach the session, so the composer keeps it.
-    private func submit(_ text: String) async -> Bool {
+    /// Sends a reply, its attachments first to the Mac, and goes to the
+    /// conversation's end, where it shows as sending until the agent's
+    /// conversation has it; false when it didn't reach the session, so the
+    /// composer keeps it.
+    private func submit(_ text: String, attachments: [PickedAttachment]) async -> Bool {
+        let reply = PendingReply(text: text, attachments: attachments)
+        if showsConversation { pending.append(reply) }
         endRequests += 1
         do {
-            try await model.submit(text, to: key)
+            let paths = try await model.upload(attachments, to: key.macID)
+            try await model.submit(Attachments.message(text, paths: paths), to: key)
             sendProblem = nil
             await reload()
             return true
         } catch {
+            pending.removeAll { $0.id == reply.id }
             sendProblem = error.localizedDescription
             return false
         }
@@ -224,21 +246,33 @@ struct ScreenTextView: View {
 }
 
 /// Answers without opening a terminal: the menu the screen shows as
-/// buttons, the keys a terminal has (behind a button), and a reply field.
-/// What the program says it does is the inbox's: the conversation and the
-/// screen show it. Return starts a new line; the button sends.
+/// buttons, the keys a terminal has (behind a button), and a reply with its
+/// attachments, in a bar floating over the content's end (patrick91/duck's
+/// composer). What the program says it does is the inbox's. Return starts a
+/// new line; the button sends.
 struct Composer: View {
     let menu: ScreenMenu?
     let isRunning: Bool
     /// Why the last reply or key didn't reach the session.
     let problem: String?
+    /// Whether "+" attaches photos and files: an agent's, which opens a
+    /// file it is given the path of.
+    var takesAttachments = false
+    var initialAttachments: [PickedAttachment] = []
     let send: @MainActor ([MobileKey]) async -> Void
     /// Sends a reply; false when it didn't reach the session.
-    let submit: @MainActor (String) async -> Bool
+    let submit: @MainActor (String, [PickedAttachment]) async -> Bool
 
     @State private var reply = ""
+    @State private var attachments: [PickedAttachment] = []
     @State private var showsKeys = false
+    @State private var sends = 0
     @FocusState private var replyFocused: Bool
+
+    /// Duck's: round buttons 34 points across, as far from the bar's edges
+    /// as from each other, so Send sits in the bar's rounded end.
+    private static let buttonSize: CGFloat = 34
+    private static let inset: CGFloat = 8
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -246,6 +280,7 @@ struct Composer: View {
                 Label(problem, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(.red)
+                    .padding(.horizontal, 6)
                     .accessibilityIdentifier("send-problem")
             }
             if let menu {
@@ -266,57 +301,98 @@ struct Composer: View {
                 }
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            HStack(alignment: .bottom, spacing: 8) {
+            if !attachments.isEmpty {
+                AttachmentStrip(attachments: $attachments)
+            }
+            HStack(alignment: .bottom, spacing: Self.inset) {
+                if takesAttachments {
+                    AttachButton(attachments: $attachments, size: Self.buttonSize)
+                }
                 Button {
                     withAnimation(.snappy) { showsKeys.toggle() }
                 } label: {
                     Image(systemName: showsKeys ? "keyboard.chevron.compact.down" : "keyboard")
-                        .font(.system(size: 18))
-                        .frame(width: 36, height: 36)
-                        .background(Color(.secondarySystemBackground), in: Circle())
+                        .font(.system(size: 15))
+                        .frame(width: Self.buttonSize, height: Self.buttonSize)
+                        .background(.fill.tertiary, in: .circle)
+                        .contentShape(.circle)
                 }
                 .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
                 .accessibilityLabel(showsKeys ? "Hide Keys" : "Show Keys")
                 .accessibilityIdentifier("show-keys")
                 TextField("Reply", text: $reply, axis: .vertical)
-                    .lineLimit(1...5)
+                    .lineLimit(1...6)
+                    .textFieldStyle(.plain)
                     .textInputAutocapitalization(.sentences)
                     .focused($replyFocused)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
+                    .padding(.vertical, 6)
+                    .frame(minHeight: Self.buttonSize, alignment: .leading)
                     .accessibilityIdentifier("reply-field")
                 Button(action: sendReply) {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 32))
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: Self.buttonSize, height: Self.buttonSize)
+                        .foregroundStyle(Color(.systemBackground))
+                        .background(Color.primary, in: .circle)
+                        .contentShape(.circle)
                 }
-                .disabled(trimmedReply.isEmpty)
+                .buttonStyle(.plain)
+                .opacity(canSend ? 1 : 0.35)
+                .disabled(!canSend)
                 .accessibilityLabel("Send")
                 .accessibilityIdentifier("send-reply")
             }
         }
         .disabled(!isRunning)
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
+        .padding(Self.inset)
+        .floatingBar(cornerRadius: Self.buttonSize / 2 + Self.inset)
+        .padding(.horizontal, 10)
         .padding(.bottom, 6)
-        .background(.bar)
+        .sensoryFeedback(.impact(weight: .light), trigger: sends)
+        .onAppear {
+            if attachments.isEmpty { attachments = initialAttachments }
+        }
     }
 
     private var trimmedReply: String {
         reply.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// Sends the reply, its Enter on its own (`MacConnection.submit`). A
-    /// reply that didn't reach the session comes back to the field, unless
-    /// something else was typed meanwhile.
+    private var canSend: Bool {
+        !trimmedReply.isEmpty || !attachments.isEmpty
+    }
+
+    /// Sends the reply and its attachments, its Enter on its own
+    /// (`MacConnection.submit`). A reply that didn't reach the session
+    /// comes back to the composer, unless something else was typed
+    /// meanwhile.
     private func sendReply() {
         let text = trimmedReply
-        guard !text.isEmpty else { return }
+        let files = attachments
+        guard !text.isEmpty || !files.isEmpty else { return }
         reply = ""
+        attachments = []
+        sends += 1
         Task {
-            if await !submit(text), reply.isEmpty {
+            if await !submit(text, files), reply.isEmpty, attachments.isEmpty {
                 reply = text
+                attachments = files
             }
+        }
+    }
+}
+
+extension View {
+    /// Liquid Glass where the system has it (iOS 26), a bar's material
+    /// before.
+    @ViewBuilder
+    func floatingBar(cornerRadius: CGFloat) -> some View {
+        if #available(iOS 26, *) {
+            glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+        } else {
+            background(.bar, in: RoundedRectangle(cornerRadius: cornerRadius))
+                .shadow(color: .black.opacity(0.08), radius: 8, y: 2)
         }
     }
 }

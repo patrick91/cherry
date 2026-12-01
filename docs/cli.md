@@ -118,6 +118,13 @@ identifies, scopes and refuses the caller (Scope And Identity).
   (Scope And Identity). So `cherry ls --project-root ROOT` lists another
   project's tabs and `cherry send NAME TEXT --project-root ROOT` finds a
   tab there by name; a tab's ID finds it from any project.
+- A tab's ID can be shortened to its start, at least its first 8
+  characters (`cherry send 1F3E3828 …`), wherever an ID or a name goes
+  (`process_id`, `process_name`, `cherry subscribe`'s IDs): it finds the
+  one tab, in any window the caller may reach, whose ID starts so, once no
+  tab has that name. When several tabs' IDs start so it is
+  `ambiguous_process_id` and nothing is sent; fewer than 8 characters are
+  only a name.
 - Long text (a brief, a message, a report, a schema) comes on standard
   input: `-`, or nothing when standard input is a pipe or a file (never a
   terminal or `/dev/null`). The app asks `cherry` for it, and for a file a
@@ -378,12 +385,18 @@ hand, as on This Mac.
 
 - `list_projects` lists the saved and open projects: each one's root, name,
   whether it is active or open, and its to-dos feature.
-- `open_project` focuses the project's most recently active window by
-  absolute `project_root`, opening it when the project is saved in Cherry
-  but none of its windows is open. A device's project is named by its key
-  (`device:<uuid>:/path`, matched by location, never as a path of This
-  Mac), or by its path there with `device` (`cherry project open
-  ~/code/app --device patmini`).
+- `open_project` opens a project saved in Cherry by absolute
+  `project_root` without taking the user's keyboard: a window of the
+  project that is open stays where it is, and when none is, its primary
+  window opens behind the window the user is in (behind every window when
+  Cherry is not the active app), entering no full screen
+  (`ProjectWindowRegistry.openInBackground`). With `focus` (`cherry
+  project open DIR --focus`, only when the user asks to see it) it brings
+  the project's most recently active window forward and makes it key, as
+  Open Project does, opening one first when none is. A device's project is
+  named by its key (`device:<uuid>:/path`, matched by location, never as a
+  path of This Mac), or by its path there with `device` (`cherry project
+  open ~/code/app --device patmini`).
 
 ## Devices
 
@@ -407,7 +420,8 @@ other Macs (docs/specs/remote-devices.md). The commands say "device", not
   `device_not_found` and `device_ambiguous` list the choices.
 - `add_project` (`cherry project add PATH [--device D] [--create]`) adds a
   folder of a device (default: the caller's) as a project and opens its
-  window (`open` false leaves it closed). On This Mac it is
+  window as `open_project` does, behind the user's unless `focus` (`open`
+  false leaves it closed). On This Mac it is
   `AgentSettings.addProject`; on a device, Add Project on <Mac>…'s
   `RemoteDeviceProjectAdding` over its SSH connection (`pwd -P`), and with
   `create` a missing folder is made first by the Omni bar's New folder
@@ -422,6 +436,34 @@ other Macs (docs/specs/remote-devices.md). The commands say "device", not
 
 Cherry has no Git worktree support: a worktree is a folder, opened as a
 project like any other.
+
+## Showing Files
+
+- `preview_files` (`cherry preview PATH… [--message TEXT] [--open]`) shows
+  the user files of the caller's own Mac in Cherry's Quick View, the panel
+  a Cmd-click on a path opens (AGENTS.md, Quick View): This Mac's for a tab
+  here, the device's for a tab of another Mac, which can name no file of
+  This Mac. `paths` (at most 10) are absolute, `~/…` or relative: the tool
+  layer joins a relative one with the caller's directory (the `cherry`
+  command's), and the app then tries it as a Cmd-click does (without a
+  `:line[:column]` suffix, which opens a text file at that line, or a
+  sentence's punctuation; from the caller's tab's directory, then its
+  project). Each is looked at on its Mac at once (over the device's SSH
+  connection, all paths together); a folder lists in the panel.
+- Then a card in the bottom right of the caller's window shows the first
+  file's thumbnail (Quick Look's; another Mac's file is copied here for it
+  when it is at most 20 MB, else its kind's icon), stacked with a count
+  when there are several, with "Codex shared preview.png" and `message`
+  under it. A click on it (or View, on hover) opens them one after another
+  (⌘← ⌘→), and the file can be dragged out of it; it stays 12 s, its
+  time running only while the window is key and the pointer is not on it. `open` opens the panel at
+  once instead, in front but without taking the keyboard from what the
+  user types in; agents pass it only when the user asked to see the files.
+  With no window to put a toast in, the panel opens so too.
+- The result lists each path (`path`, `found_path`, `kind` `file` or
+  `folder`, both nil when it was not found), the `machine` and `opened`.
+  Errors: `file_not_found` (none was found), `files_unreachable` (the
+  device did not answer), `invalid_argument` (no paths, more than 10).
 
 ## Process Tools
 
@@ -525,12 +567,16 @@ process tools include activity metadata:
 - `agent_activity_state` (agent processes only): what the agent reports with
   the program status protocol (OSC 7501,
   https://www.superlogical.com/rex/docs/build/program-status), which Claude
-  Code (2.1.295 and later) and Pi (1.1.0 and later) send: `working`, `idle`
-  (at its prompt, or done with a turn), `permission` (blocked waiting for an
-  approval), `needs_input` (blocked on a question to the user or a login:
-  the turn waits on an answer), `error`, or `unknown` while it reports
-  nothing. Cherry never guesses the state from the screen: an agent that does
-  not speak the protocol (Codex, Amp, older versions) stays `unknown`.
+  Code (2.1.295 and later), Pi (1.1.0 and later) and Codex (0.163 and later)
+  send: `working`, `idle` (at its prompt, or done with a turn), `permission`
+  (blocked waiting for an approval), `needs_input` (blocked on a question to
+  the user or a login: the turn waits on an answer), `error`, or `unknown`
+  while it reports nothing. Cherry never guesses the state from the screen:
+  an agent that does not speak the protocol (Amp, Codex before 0.163, older
+  versions) stays `unknown`, and one that reports `working` is working, even
+  when its screen looks done. Codex before 0.169 reports `working` after its
+  turn ended for as long as a background terminal runs (its footer says
+  "1 background terminal running"; `/stop` in Codex ends them).
 - `program_status` (any process whose program reports its status): the
   program's own record, `state` (`idle`, `working`, `done`, `blocked`,
   `error`), `kind` for `blocked` (`permission`, `question`, `auth`),
@@ -690,13 +736,13 @@ to their events and ends its turn; Cherry tells it when something happened.
   on screen when the watch began do not count). The default is all but
   `output_match`. Only processes the caller may reach can be watched: a
   caller on another Mac only its Mac's (`terminal_not_found` otherwise).
-- An agent that reports no status (Amp, Codex: `unknown`, which its status
-  stays) is `done` once its screen changed after a submitted turn and then
-  stayed still for 2 s, as `wait_for_process_idle` falls back to its output
-  going quiet; the event has `basis: "output_quiet"`. Once per turn: the
-  next one comes after another submitted turn (a turn submitted before its
-  program restarted never does). A program that pauses with a still screen
-  in the middle of its turn looks done too.
+- An agent that reports no status (Amp, Codex before 0.163: `unknown`, which
+  its status stays) is `done` once its screen changed after a submitted turn
+  and then stayed still for 2 s, as `wait_for_process_idle` falls back to
+  its output going quiet; the event has `basis: "output_quiet"`. Once per
+  turn: the next one comes after another submitted turn (a turn submitted
+  before its program restarted never does). A program that pauses with a
+  still screen in the middle of its turn looks done too.
 - A state that already holds when the subscription is made is reported at
   once with `initial: true`: an agent whose last turn completed is `done`
   (one that reports no status: quiet after its turn; a tab nothing read
@@ -761,7 +807,11 @@ to their events and ends its turn; Cherry tells it when something happened.
   refused the subscriber's input at that question or permission, or the
   subscriber read the process's status or output, after the event or while
   the process kept that state (`MonitorSubscription.processSeen`); or the
-  process no longer waits on it. The line
+  process no longer waits on it. Nothing about a process the subscriber
+  closed itself (`cherry close`, `cherry task cancel --close`) wakes it
+  either: neither what it did before (a `done` not yet read) nor its
+  `closed` or `exited`; they stay readable, and the tab's events are news
+  again if the close is undone. The line
   names only the subscription and event counts, never text a watched
   process controls (names, titles or output), so it cannot carry
   instructions from a worker. Settings › Agents › Monitors › Wake
@@ -772,6 +822,36 @@ to their events and ends its turn; Cherry tells it when something happened.
   `subscriber_process_id` that is not the caller, or a `cherry` that does
   not run under its tab) only polls.
 - The wake line is typed input, which every agent CLI takes.
+- **Reply watches.** An agent that messages another agent should not have to
+  ask again whether it answered. When an agent tab Cherry confirms is the
+  caller submits a message to another agent (`send_process_input` with
+  `submit` and text, `send_agent_message`, `cherry send`) or answers its menu
+  (`answer_prompt`), Cherry makes a subscription for it, a reply watch
+  (`reply: true` in `list_subscriptions`; `reply_watch_subscription_id` in
+  the input's answer). It watches that agent for the default events until
+  the turn ends (`done`, `error`, `exited` or `closed`; a question on the
+  way is told and watched past) and wakes the caller as any subscription
+  does, with `(the agent you messaged)` after its id:
+
+  ```text
+  [cherry] Monitor mon-… (the agent you messaged): 1 event ready (1 done). Run cherry events mon-… to read them.
+  ```
+
+  A `done` of a reply watch wakes the caller even when the agent began
+  another turn since. The watch goes once its turn's end was read (or an
+  hour after it ended unread), when a wait of the caller's on that agent
+  ends with the turn (`wait_for_process_idle` returning `idle`, `exited`,
+  `closed` or `agent_error`: the `send` that waited it out, or a later
+  `cherry wait`), or when the caller messages that agent again (the new
+  message's watch replaces it). `send_agent_message` names it as
+  `reply_watch` (`subscription_id` and a `note`) only while the turn goes
+  on: its wait timed out, or `wait_for_idle` was false. There is none for a
+  caller Cherry cannot confirm or that is not an agent, for a caller that
+  already watches the agent with a wake subscription of its own, for the
+  worker of an open task the caller's run owns (its run's settle wakes the
+  caller), or with wake lines turned off. A task's settle that came before
+  the message is none of its news. It counts toward the caller's 32
+  subscriptions.
 - A subscription ends with `unsubscribe`, when its subscriber's tab closes,
   or, without a subscriber, after an hour without a `wait_for_events` call.
   Subscriptions live in memory: after Cherry relaunches, `wait_for_events`
@@ -823,6 +903,21 @@ Codex, Pi and others.
   (the caller, which the tool layer names by default, or an explicit
   `parent_agent_id`) owns the task that way; a project that is not open is
   `project_unavailable`, whose message names `cherry project open DIR`.
+- `working_directory` (`cherry spawn agent NAME --working-directory DIR
+  --task -`) starts the worker in another folder, usually a git worktree the
+  orchestrator made for it (`git worktree add ../app-fix -b fix`), while it
+  stays in the caller's project: nested under the caller in its window, with
+  the project's `CHERRY_PROJECT_ROOT`, commands and agents. The worktree is
+  never added as a project. A relative folder is the caller's own
+  directory's (the project's folder when the caller's directory is unknown,
+  or when `device` names another Mac's project); `.` and `..` are taken out
+  by name, as `cd` does. On This Mac the folder must exist, else
+  `invalid_working_directory` before anything is spawned (a task included);
+  on another Mac it is that Mac's path (its host expands `~` and `~/…`, and
+  refuses a missing folder when the tab starts). The tab restarts
+  there. `spawn_process` takes `working_directory` for a terminal the same
+  way. Removing the worktree once its branch is merged is the orchestrator's
+  job.
 - Once the worker is ready, Cherry types one line into it:
 
   ```text
@@ -869,7 +964,9 @@ Codex, Pi and others.
   monitors' rule: at its composer, screen still, nobody typing, not in a
   `wait_for_tasks` call on that run, never at a prompt), once per settle,
   unless it already read the settle with `wait_for_tasks` or caused it
-  with its own `cancel_tasks`:
+  with its own `cancel_tasks` or by closing the worker's tab (a task
+  cancelled because its worker's tab was closed is cancelled by whoever
+  closed it, so that agent's monitors get no settle `done` for it either):
 
   ```text
   [cherry] Run run-…: 3 tasks settled (2 reported, 1 failed). Run cherry task wait run-… to read them, and cherry task get for each result.
@@ -1078,6 +1175,29 @@ its tab just launched, never for a restored, adopted or attached agent, and
 never on a permission menu. A restored agent has been running for a while;
 input to it is checked as above.
 
+The first input to an agent its tab just launched waits until the agent took
+over its terminal: it reported its status, or turned on bracketed paste, the
+kitty keyboard protocol or the alternate screen, as its session host tells
+(at most 30 s; a tab whose host cannot tell does not wait). Before that the
+terminal's line editing is on (the login shell starting the CLI, or the CLI
+still loading): an Enter typed then reaches the CLI as a newline, which it
+puts in its composer, and a line longer than 1 KiB is cut.
+
+The first message of `cherry spawn agent NAME --message` (`spawn_agent` with
+`message`, or an agent's `text` in `spawn_process`) into a CLI Cherry knows
+then waits as a task's kickoff does: for its composer on a screen still for a
+second (an agent that reports its status: until it reports `idle`). Typed is
+not sent: an agent CLI can show its composer before it takes input (Claude
+Code while it loads) and drop the Enter. So for up to a minute after it was
+typed, until the agent's turn starts, Cherry looks at its screen once it has
+been still for a second, nobody types into the tab and the agent is idle: a
+message still in the composer (the start of its first line, a part of it at
+least 24 characters long when the composer shows only the rows around its
+cursor, or the CLI's placeholder for a paste, such as `[Pasted text #1 +12
+lines]`) gets its Enter, at most twice. Unlike a kickoff it is never typed
+again, and a message no longer in the composer counts as sent. `sent_bytes`
+says what was typed, not that it was submitted.
+
 ### Answering A Menu
 
 `answer_prompt` (`process_id` or `process_name`, and `choice`) picks an
@@ -1244,7 +1364,7 @@ The tools, the control socket's tool requests and the `cherry` command
 have a group of their own in `Scripts/test-session-suites unit` (and CI),
 **ControlTool** (`--filter ControlTool`):
 
-- `ControlToolCatalogTests`: the 55 tools in their order, the list encoded
+- `ControlToolCatalogTests`: the 56 tools in their order, the list encoded
   byte for byte as `Fixtures/mcp-tools-list.json` (for a client Cherry
   knows nothing of) and the schemas as `Fixtures/mcp-tool-schemas.json`,
   the facts agents act on, the

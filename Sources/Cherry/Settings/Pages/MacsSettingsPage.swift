@@ -1,32 +1,45 @@
 import AppKit
 import SwiftUI
 
-/// Settings › Macs: the user's other Macs, where tabs run over
-/// SSH, one card each (how it stands, its name, SSH destination, color and
-/// projects, and what can be done with it), Add Mac…, and the SSH hosts
-/// saved for persistent sessions that no Mac uses. It never connects a Mac:
-/// it shows what their connections know (`RemoteDeviceSettingsModel`).
-/// Only the copy of Cherry that keeps the Macs changes them; another copy
-/// shows them read-only. No page reset: a Mac's color resets on its row.
+/// Settings › Devices (the `macs` page): the user's other Macs, where tabs
+/// run over SSH, one card each (how it stands, its name, SSH destination
+/// and color, the iPhones paired with it, and what can be done with it:
+/// Pair iPhone… among them), Add Mac…, the iPhones paired with this Mac
+/// (Pair iPhone…, `PairPhoneSheet`; Remove…), and the SSH hosts saved for
+/// persistent sessions that no Mac uses. It never connects a Mac: it shows
+/// what their connections know (`RemoteDeviceSettingsModel`), and reads a
+/// Mac's iPhones only over its SSH master while that is up
+/// (`DevicePhonesModel`). Only the copy of Cherry that keeps the Macs
+/// changes them; another copy shows them read-only. No page reset: a Mac's
+/// color resets on its row.
 struct MacsSettingsPage: View, SettingsPageContent {
     @StateObject private var model: RemoteDeviceSettingsModel
+    @StateObject private var phones: PairedPhonesModel
+    @StateObject private var devicePhones: DevicePhonesModel
 
     @Environment(\.settingsActions) private var actions
     @State private var isAddingMac = false
+    @State private var isPairingPhone = false
     @State private var addingProject: RemoteDeviceReference?
+    @State private var pairingDevice: RemoteDeviceReference?
     @State private var confirmation: SettingsConfirmation?
     /// Whether a This Mac window is open for Persistent Sessions on <Mac>…
     /// (`tracksPersistentSessionsAvailability`).
     @State private var canShowPersistentSessions = false
 
-    /// `model`: the app's Macs unless a test gives its own.
-    init(model: RemoteDeviceSettingsModel? = nil) {
+    /// `model`: the app's Macs unless a test gives its own; `phones`: the
+    /// phones in the user's `~/.ssh/authorized_keys`, and `devicePhones`
+    /// those of the other Macs, unless a test gives its own.
+    init(model: RemoteDeviceSettingsModel? = nil, phones: PairedPhonesModel? = nil, devicePhones: DevicePhonesModel? = nil) {
         _model = StateObject(wrappedValue: model ?? RemoteDeviceSettingsModel())
+        _phones = StateObject(wrappedValue: phones ?? PairedPhonesModel())
+        _devicePhones = StateObject(wrappedValue: devicePhones ?? DevicePhonesModel())
     }
 
     var body: some View {
         SettingsPageScroll(SettingsPage.macs.title) {
             yourMacsSection
+            yourPhonesSection
             if !model.sshHostsNotAdded.isEmpty {
                 sshHostsSection
             }
@@ -41,9 +54,25 @@ struct MacsSettingsPage: View, SettingsPageContent {
                 }
             }
         }
+        .sheet(isPresented: $isPairingPhone, onDismiss: { phones.reload() }) {
+            PairPhoneSheet(model: {
+                let pairing = MobilePairingModel(keys: phones.keys)
+                pairing.onPaired = { [phones] in phones.reload() }
+                return pairing
+            }())
+        }
         .sheet(item: $addingProject) { reference in
             AddDeviceProjectSheet(deviceID: reference.id, store: model.store) { key in
                 actions.openProjectWindow(key)
+            }
+        }
+        .sheet(item: $pairingDevice, onDismiss: { devicePhones.reload(model.store.devices) }) { reference in
+            if let device = model.store.device(id: reference.id), let keys = devicePhones.keys(device, true) {
+                PairPhoneSheet(model: {
+                    let pairing = MobilePairingModel(target: RemotePhonePairing.target(for: device, keys: keys))
+                    pairing.onPaired = { [devicePhones] in devicePhones.reload(device, connects: true) }
+                    return pairing
+                }())
             }
         }
         .onAppear {
@@ -51,8 +80,16 @@ struct MacsSettingsPage: View, SettingsPageContent {
             // "Update available".
             RemoteHostHelpers.preloadApp()
             model.update()
+            phones.reload()
+            devicePhones.reload(model.store.devices)
         }
+        // A Mac that connects shows its iPhones.
+        .onChange(of: connectedMacs) { _, _ in devicePhones.reload(model.store.devices) }
         .tracksPersistentSessionsAvailability($canShowPersistentSessions)
+    }
+
+    private var connectedMacs: Set<UUID> {
+        Set(model.rows.filter { if case .connected = $0.status { true } else { false } }.map(\.id))
     }
 
     // MARK: Your Macs
@@ -86,7 +123,10 @@ struct MacsSettingsPage: View, SettingsPageContent {
                         },
                         openProject: { key in actions.openProjectWindow(key) },
                         addProject: { addingProject = RemoteDeviceReference(id: row.id) },
-                        confirm: { confirmation = $0 }
+                        phones: devicePhones.phones[row.id] ?? [],
+                        pairPhone: { pairingDevice = RemoteDeviceReference(id: row.id) },
+                        limitPhone: { phone in limit(phone, onMac: row) },
+                        removePhone: { phone in confirmation = removePhoneConfirmation(phone, fromMac: row) }
                     )
                 }
                 SettingsCaption(Self.listCaption)
@@ -105,6 +145,113 @@ struct MacsSettingsPage: View, SettingsPageContent {
         } else {
             SettingsEmptyState(title: Self.emptyTitle, message: Self.emptyMessage, systemImage: "desktopcomputer")
         }
+    }
+
+    // MARK: Your iPhones
+
+    /// Its title and Pair iPhone… above the paired phones (or the empty
+    /// state), each with its key's fingerprint and Remove…; one paired
+    /// before Cherry limited keys says it has full SSH access, with Limit to
+    /// Cherry.
+    private var yourPhonesSection: some View {
+        VStack(alignment: .leading, spacing: SettingsDesign.Metrics.columnSpacing) {
+            SettingsSectionHeader("Your iPhones") {
+                SettingsLinkButton("+ Pair iPhone…") { isPairingPhone = true }
+            }
+            if phones.phones.isEmpty {
+                SettingsSection {
+                    SettingsEmptyState(title: Self.phonesEmptyTitle, message: Self.phonesEmptyMessage, systemImage: "iphone") {
+                        Button("Pair iPhone…") { isPairingPhone = true }
+                            .settingsButton(.primary)
+                    }
+                }
+            } else {
+                SettingsSection {
+                    ForEach(phones.phones) { phone in
+                        PhoneListItem(phone: phone, mac: "this Mac") {
+                            limit(phone)
+                        } remove: {
+                            confirmation = removePhoneConfirmation(phone)
+                        }
+                    }
+                }
+                SettingsCaption(Self.phonesCaption)
+            }
+        }
+        .settingsRow(.macsPhones)
+    }
+
+    private func limit(_ phone: AuthorizedPhoneKeys.Phone) {
+        do {
+            try phones.limit(phone)
+        } catch {
+            confirmation = Self.couldNotLimit(phone, error)
+        }
+    }
+
+    /// Limit to Cherry of a phone paired with another Mac, over SSH.
+    private func limit(_ phone: AuthorizedPhoneKeys.Phone, onMac row: RemoteDeviceSettingsRow) {
+        guard let device = model.store.device(id: row.id) else { return }
+        Task {
+            do {
+                try await devicePhones.limit(phone, on: device)
+            } catch {
+                confirmation = Self.couldNotLimit(phone, error)
+            }
+        }
+    }
+
+    private static func couldNotLimit(_ phone: AuthorizedPhoneKeys.Phone, _ error: any Error) -> SettingsConfirmation {
+        SettingsConfirmation(
+            title: "Couldn't limit “\(phone.name)”",
+            message: [error.localizedDescription, (error as? any PhoneKeyFailure)?.line].compactMap(\.self).joined(separator: "\n\n"),
+            choices: [.init("OK", isDefault: true)]
+        )
+    }
+
+    private func removePhoneConfirmation(_ phone: AuthorizedPhoneKeys.Phone, fromMac row: RemoteDeviceSettingsRow) -> SettingsConfirmation {
+        SettingsConfirmation(
+            title: "Remove “\(phone.name)” from \(row.name)?",
+            message: "It can no longer reach \(row.name) over SSH: Cherry removes its key from ~/.ssh/authorized_keys there.",
+            choices: [
+                .init("Remove", role: .destructive) { [devicePhones, model] in
+                    guard let device = model.store.device(id: row.id) else { return }
+                    Task {
+                        do {
+                            try await devicePhones.remove(phone, from: device)
+                        } catch {
+                            confirmation = SettingsConfirmation(
+                                title: "Couldn't remove “\(phone.name)”",
+                                message: error.localizedDescription,
+                                choices: [.init("OK", isDefault: true)]
+                            )
+                        }
+                    }
+                },
+                .cancel(),
+            ]
+        )
+    }
+
+    private func removePhoneConfirmation(_ phone: AuthorizedPhoneKeys.Phone) -> SettingsConfirmation {
+        SettingsConfirmation(
+            title: "Remove “\(phone.name)”?",
+            message: "It can no longer reach this Mac over SSH: Cherry removes its key from ~/.ssh/authorized_keys.",
+            choices: [
+                .init("Remove", role: .destructive) { [phones] in
+                    do {
+                        try phones.remove(phone)
+                    } catch {
+                        confirmation = SettingsConfirmation(
+                            title: "Couldn't remove “\(phone.name)”",
+                            message: error.localizedDescription,
+                            choices: [.init("OK", isDefault: true)]
+                        )
+                    }
+                },
+                .cancel(),
+            ]
+        )
     }
 
     // MARK: SSH hosts
@@ -193,7 +340,12 @@ struct MacsSettingsPage: View, SettingsPageContent {
     static let emptyMessage = "Add a Mac you reach over SSH. Its projects open in their own windows and their tabs run there."
     static let automaticColorTitle = "Automatic"
     static let colorHelp = "Marks this Mac's windows and tabs. Automatic picks a color from the Mac's identity."
-    static let projectsHelp = "Folders you added on this Mac, and ones you hid from the project picker."
+    static let phonesEmptyTitle = "No iPhones yet"
+    static let phonesEmptyMessage = "Pair Cherry for iOS to see your agents and sessions on your iPhone, and to answer them."
+    static let phonesCaption = "Each reaches your Cherry sessions on this Mac over SSH with its own key, which Cherry added to ~/.ssh/authorized_keys limited to them: it can see them and type into them, but can't log in, run other commands or forward ports. To pair one with another of your Macs, use Pair iPhone… on its card."
+    static func phoneFullAccessHelp(mac: String) -> String {
+        "Paired before Cherry limited iPhone keys: it can log in to \(mac) over SSH like your own keys. Limit to Cherry lets it reach only Cherry's sessions."
+    }
     static let sshHostsCaption = "Hosts you saved for persistent sessions that aren't added as Macs. Sessions on SSH hosts always keep running when you close a tab, close a window or quit."
 
     // MARK: Search
@@ -217,13 +369,20 @@ struct MacsSettingsPage: View, SettingsPageContent {
                 route: .page(.macs),
                 section: "Your Macs",
                 title: device.name,
-                // Its projects, as its card shows them.
-                keywords: ["ssh", "destination"] + (device.addedProjects + device.hiddenProjects).map {
-                    ProjectSwitcherModel.displayPath($0, home: device.homeDirectory)
-                },
+                keywords: ["ssh", "destination"],
                 value: device.sshDestination
             )
         }
+        // Its phones are read from ~/.ssh/authorized_keys only when the page
+        // shows: search reads no file.
+        rows.append(SettingsSearchRow(
+            id: .macsPhones,
+            route: .page(.macs),
+            section: "",
+            title: "Your iPhones",
+            help: phonesCaption,
+            keywords: ["iphone", "phone", "mobile", "pair", "qr", "authorized_keys"]
+        ))
         let sshHosts = RemoteDeviceSettingsModel.sshHostsNotAdded(hosts: context.sshHosts, devices: devices)
         if !sshHosts.isEmpty {
             rows.append(SettingsSearchRow(
@@ -242,14 +401,16 @@ struct MacsSettingsPage: View, SettingsPageContent {
 
 extension SettingsRowID {
     static let macsSSHHosts: Self = "macs.sshHosts"
+    static let macsPhones: Self = "macs.phones"
 }
 
 // MARK: - A Mac's card
 
 /// A Mac's card: its header (tile, name, Update
 /// available, status and what is wrong, Trust New Identity… or Reconnect,
-/// and `···`), its name, SSH destination, color and projects, and its
-/// actions. Changes are off while another copy of Cherry keeps the Macs.
+/// and `···`), its name, SSH destination and color, and its actions. Its
+/// projects are the project picker's (Add Project on <Mac>… is in `···`).
+/// Changes are off while another copy of Cherry keeps the Macs.
 private struct MacCard: View {
     let row: RemoteDeviceSettingsRow
     let model: RemoteDeviceSettingsModel
@@ -259,7 +420,11 @@ private struct MacCard: View {
     let openProject: @MainActor (String) -> Void
     /// Add Project on <Mac>…'s sheet.
     let addProject: @MainActor () -> Void
-    let confirm: @MainActor (SettingsConfirmation) -> Void
+    /// The iPhones paired with it, as last read.
+    let phones: [AuthorizedPhoneKeys.Phone]
+    let pairPhone: @MainActor () -> Void
+    let limitPhone: @MainActor (AuthorizedPhoneKeys.Phone) -> Void
+    let removePhone: @MainActor (AuthorizedPhoneKeys.Phone) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -293,13 +458,17 @@ private struct MacCard: View {
                 .disabled(!model.canModify)
             }
 
-            let projects = row.projects
-            if !projects.isEmpty {
-                projectsLabel
-                ForEach(Array(projects.enumerated()), id: \.element.id) { index, project in
-                    projectItem(project)
-                        // No separator between the label and the list.
-                        .settingsSeparatorAbove(index > 0)
+            if !phones.isEmpty {
+                SettingsGroupLabel("iPhones")
+                    .settingsSeparatorAbove(false)
+                ForEach(Array(phones.enumerated()), id: \.element.id) { index, phone in
+                    PhoneListItem(phone: phone, mac: row.name) {
+                        limitPhone(phone)
+                    } remove: {
+                        removePhone(phone)
+                    }
+                    // No separator between the label and the list.
+                    .settingsSeparatorAbove(index > 0)
                 }
             }
 
@@ -367,55 +536,10 @@ private struct MacCard: View {
             : SettingsDesign.Colors.hex(SettingsDesign.TileColors.projectWithoutColor)
     }
 
-    // MARK: Projects
-
-    /// "Projects" and what the list holds: no separator
-    /// above it, nor between it and the first folder.
-    private var projectsLabel: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            SettingsGroupLabel("Projects")
-            Text(MacsSettingsPage.projectsHelp)
-                .font(SettingsDesign.Fonts.groupLabel)
-                .foregroundStyle(.tertiary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, SettingsDesign.Metrics.rowHorizontalPadding)
-        }
-        .settingsSeparatorAbove(false)
-    }
-
-    private func projectItem(_ project: RemoteDeviceSettingsRow.Project) -> some View {
-        SettingsListItem {
-            Text(project.displayPath)
-                .font(SettingsDesign.Fonts.mono)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .help(project.path)
-        } trailing: {
-            SettingsStatusText(project.isHidden ? "Hidden" : "Added")
-            if project.isHidden {
-                Button("Show Again") {
-                    model.showProjectAgain(path: project.path, on: row.id)
-                }
-                .settingsButton(size: .small)
-                .disabled(!model.canModify)
-            } else {
-                Button("Remove…") {
-                    confirm(RemoteDeviceAlerts.removeProjectConfirmation(path: project.displayPath, deviceName: row.name) {
-                        model.hideProject(path: project.path, on: row.id)
-                    })
-                }
-                .settingsButton(size: .small)
-                .disabled(!model.canModify)
-            }
-        }
-    }
-
     // MARK: Actions
 
-    /// Update Session Host… (or Reinstall) when one applies, Set Up Cherry
-    /// MCP…, and Remove…, at the trailing end.
+    /// Update Session Host… (or Reinstall) when one applies, Pair iPhone…
+    /// (while it answers as itself), and Remove…, at the trailing end.
     private var actionsRow: some View {
         HStack(spacing: 8) {
             Spacer(minLength: 0)
@@ -426,6 +550,11 @@ private struct MacCard: View {
                 .settingsButton()
                 .disabled(!model.canModify)
             }
+            Button("Pair iPhone…") {
+                pairPhone()
+            }
+            .settingsButton()
+            .disabled(!row.allowsOpening)
             Button("Remove…", role: .destructive) {
                 model.confirmRemove(row.id)
             }
@@ -483,3 +612,33 @@ private struct MacNameField: View {
         }
     }
 }
+
+/// A paired iPhone's row: its name and key's fingerprint, Full SSH access
+/// with Limit to Cherry for one paired before Cherry limited keys, and
+/// Remove….
+private struct PhoneListItem: View {
+    let phone: AuthorizedPhoneKeys.Phone
+    /// The Mac it is paired with ("this Mac", "patstudio").
+    let mac: String
+    let limit: @MainActor () -> Void
+    let remove: @MainActor () -> Void
+
+    var body: some View {
+        SettingsListItem {
+            SettingsListLabel(phone.name, subtitle: phone.key.fingerprint, monospacedSubtitle: true) {
+                if !phone.isLimited {
+                    SettingsTag("Full SSH access", style: .warning)
+                        .help(MacsSettingsPage.phoneFullAccessHelp(mac: mac))
+                }
+            }
+        } trailing: {
+            if !phone.isLimited {
+                Button("Limit to Cherry") { limit() }
+                    .settingsButton()
+            }
+            Button("Remove…") { remove() }
+                .settingsButton()
+        }
+    }
+}
+

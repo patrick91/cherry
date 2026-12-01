@@ -295,7 +295,10 @@ impl DisplayStream {
                     .notifications
                     .push((batch.terminal.len(), self.pending.clone()));
             }
+            // Program resume reports reach neither (the holder takes them).
+            let resume = self.pending.starts_with(b"\x1b]7577;");
             match route(&self.pending) {
+                _ if resume => {}
                 Route::Both => {
                     batch.terminal.extend(&self.pending);
                     batch

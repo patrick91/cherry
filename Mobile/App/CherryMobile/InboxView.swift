@@ -11,6 +11,7 @@ struct InboxView: View {
     @State private var filter: InboxFilter = .all
     /// The quiet projects opened to show their sessions.
     @State private var openQuiet: Set<String> = []
+    @State private var isStartingSession = false
 
     var body: some View {
         ScrollView {
@@ -53,6 +54,25 @@ struct InboxView: View {
                     Label("Macs", systemImage: "desktopcomputer")
                 }
             }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    isStartingSession = true
+                } label: {
+                    Label("New Session", systemImage: "square.and.pencil")
+                }
+                .disabled(!model.macs.contains { $0.status == .connected })
+                .accessibilityIdentifier("new-session")
+            }
+        }
+        .sheet(isPresented: $isStartingSession) {
+            NewSessionView { key in
+                path.append(.session(key))
+            }
+        }
+        .task {
+            guard model.launch.screen == .newSession else { return }
+            await model.waitUntilListed(DemoMac.endpoint.id)
+            isStartingSession = true
         }
     }
 
@@ -160,7 +180,13 @@ struct InboxView: View {
         } else if model.macs.contains(where: { $0.status == .connecting || $0.status == .idle || $0.status.isReconnecting }) {
             ProgressView("Connecting…")
         } else if !model.macs.contains(where: \.status.isFailure) {
-            ContentUnavailableView("No sessions", systemImage: "terminal", description: Text("Your Macs have no Cherry sessions running."))
+            ContentUnavailableView {
+                Label("No sessions", systemImage: "terminal")
+            } description: {
+                Text("Your Macs have no Cherry sessions running.")
+            } actions: {
+                Button("New Session") { isStartingSession = true }
+            }
         }
     }
 }

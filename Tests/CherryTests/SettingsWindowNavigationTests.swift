@@ -38,7 +38,7 @@ private func keyDown(_ characters: String, modifiers: NSEvent.ModifierFlags = [.
         .sessions, .interface, .themes, .terminal, .shortcuts, .notifications, .macs, .agents, .projects, .updates,
     ])
     #expect(SettingsPage.allCases.map(\.title) == [
-        "Sessions", "Interface", "Themes", "Terminal", "Shortcuts", "Notifications", "Macs", "Agents",
+        "Sessions", "Interface", "Themes", "Terminal", "Shortcuts", "Notifications", "Devices", "Agents",
         "Projects", "Updates",
     ])
     #expect(SettingsPage.allCases.map(\.sidebarGroup) == [0, 1, 1, 2, 2, 2, 3, 3, 3, 4])
@@ -59,7 +59,7 @@ private func keyDown(_ characters: String, modifiers: NSEvent.ModifierFlags = [.
     ))
     #expect(SettingsPage.shortcuts.tile == SettingsTileStyle(.symbol("command"), background: "#8E8E93"))
     #expect(SettingsPage.notifications.tile == SettingsTileStyle(.symbol("bell.fill"), background: "#F97316"))
-    #expect(SettingsPage.macs.tile == SettingsTileStyle(.symbol("desktopcomputer"), background: "#0A84FF"))
+    #expect(SettingsPage.macs.tile == SettingsTileStyle(.symbol("laptopcomputer.and.iphone"), background: "#0A84FF"))
     #expect(SettingsPage.agents.tile == SettingsTileStyle(.symbol("sparkles"), background: "#A855F7"))
     #expect(SettingsPage.projects.tile == SettingsTileStyle(.symbol("folder.fill"), background: "#D98E04"))
     #expect(SettingsPage.updates.tile == SettingsTileStyle(.symbol("arrow.down.circle"), background: "#22A55B"))
@@ -409,12 +409,14 @@ private func keyDown(_ characters: String, modifiers: NSEvent.ModifierFlags = [.
     #expect(items.map(\.route) == [
         .agent("codex"), .agent("claude"), .agent("gemini"), .agent("reviewer"), .agent("work"),
     ])
-    // A CLI's letters; a custom agent's name's first two; an agent that runs
-    // a known CLI under another name has that CLI's.
+    // A CLI's logo; a custom agent's name's first two letters; an agent that
+    // runs a known CLI under another name has that CLI's.
     #expect(items.map(\.tile.glyph) == [
-        .letters("Cx"), .letters("Cl"), .letters("Ge"), .letters("Re"), .letters("Cl"),
+        .logo("openai"), .logo("claude"), .logo("gemini"), .letters("Re"), .logo("claude"),
     ])
-    #expect(items.allSatisfy { $0.tile.background == "#55555C" })
+    // In the CLI's colors; a custom agent on the agents' gray.
+    #expect(items.map(\.tile.background) == ["#FFFFFF", "#D97757", "#3C7BF6", "#55555C", "#D97757"])
+    #expect(items.map(\.tile.foreground) == ["#0D0D0D", "#FFFFFF", "#FFFFFF", "#FFFFFF", "#FFFFFF"])
     #expect(items.map(\.isOff) == [false, false, true, false, false])
     #expect(SettingsSidebarItems.offOpacity == 0.55)
 }

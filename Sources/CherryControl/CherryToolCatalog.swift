@@ -11,7 +11,7 @@ import os
 /// fields in get_process_status, the selection rule in the instructions and
 /// select_process, the Todos requirement in list_todos.
 public enum CherryToolCatalog {
-    /// The 55 tools, in the order clients list them.
+    /// The 56 tools, in the order clients list them.
     public static func tools(for profile: ToolClientProfile) -> [CherryToolDefinition] {
         let maximumWait = waitCap(for: profile)
         let defaultWait = CherryControl.defaultWaitMilliseconds
@@ -30,10 +30,11 @@ public enum CherryToolCatalog {
             ),
             tool(
                 "open_project",
-                "Focus (or open) a saved project's window.",
+                "Open a saved project's window behind the user's, or bring it forward with focus.",
                 properties: [
                     "project_root": string("Absolute path."),
-                    "device": string(deviceParameter)
+                    "device": string(deviceParameter),
+                    "focus": boolean("Bring it forward; only when the user asks to see it.")
                 ],
                 required: ["project_root"],
                 annotations: idempotent
@@ -51,7 +52,8 @@ public enum CherryToolCatalog {
                     "path": string("Absolute or ~/…"),
                     "device": string("Default: yours."),
                     "create": boolean("Make the folder."),
-                    "open": boolean("Default true.")
+                    "open": boolean("Default true."),
+                    "focus": boolean("Bring its window forward; only when the user asks to see it.")
                 ],
                 required: ["path"],
                 annotations: additive
@@ -300,6 +302,7 @@ public enum CherryToolCatalog {
                     "run_id": string("With task: run to join; default your current one."),
                     "result_schema": object("With task: JSON Schema of the value: type, properties, required, items, enum, additionalProperties; other keywords are refused before anything is spawned."),
                     "allow_subagents": boolean("With task: it may use its CLI's subagents."),
+                    "working_directory": string("Folder to start in, e.g. a git worktree you made for it, not a new project; relative to your directory. Default: the project's."),
                     "project_root": string("Default: yours."),
                     "device": string(deviceParameter),
                     "parent_agent_id": string(defaultCallerAgent),
@@ -349,6 +352,17 @@ public enum CherryToolCatalog {
                 annotations: idempotent
             ),
             tool(
+                "preview_files",
+                "Show the user files of your Mac in Cherry's Quick View (images, PDFs, text at path:LINE, folders): a toast in your window opens them. Errors: file_not_found (none found; the rest are listed in files).",
+                properties: [
+                    "paths": stringArray("Absolute, ~/…, or relative to your directory. At most 10."),
+                    "message": string("Shown with them."),
+                    "open": boolean("Open at once; only when the user asked to see them.")
+                ],
+                required: ["paths"],
+                annotations: additive
+            ),
+            tool(
                 "send_process_input",
                 "Type text or bytes into a process; sent_bytes counts what reached it. Input is never typed into a permission prompt. Errors: process_not_accepting_input (ended or disconnected; nothing sent), agent_awaiting_permission (nothing sent: answer_prompt, or keys as raw_base64 without submit), agent_awaiting_input (a question; likewise), input_not_delivered (host refused it), input_maybe_delivered (answer lost: check output first), input_partially_delivered (only a first part arrived: don't resend all).",
                 properties: processSelectorProperties([
@@ -362,7 +376,7 @@ public enum CherryToolCatalog {
             ),
             tool(
                 "send_agent_message",
-                "Message an agent and wait until it is idle. Never typed into a permission prompt (agent_awaiting_permission) or a question (agent_awaiting_input): nothing is sent; use answer_prompt. For long work, send with wait_for_idle false, subscribe and end your turn.",
+                "Message an agent and wait until it is idle. Never typed into a permission prompt (agent_awaiting_permission) or a question (agent_awaiting_input): nothing is sent; use answer_prompt. When it returns before the agent's turn ended (timed out, or wait_for_idle false), Cherry watches that turn for you (reply_watch) and types a line into your tab when it ends: end your turn.",
                 properties: processSelectorProperties([
                     "message": string("Enter is added."),
                     "wait_for_idle": boolean(defaultTrue),

@@ -32,7 +32,7 @@ public struct ReconnectPolicy: Equatable, Sendable {
         case .unreachable, .noSessionHost, .failed:
             return true
         case .authenticationFailed, .hostKeyMismatch, .cherryNotFound, .protocolMismatch, .sessionGone,
-             .transcriptUnsupported, .noConversation:
+             .transcriptUnsupported, .createUnsupported, .uploadUnsupported, .fileUnsupported, .noConversation:
             return false
         }
     }

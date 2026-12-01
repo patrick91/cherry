@@ -114,6 +114,44 @@ struct LoopbackTests {
         await #expect(throws: MacConnectionError.self) { try await connection.sessions() }
     }
 
+    /// The phone's Create, as the real host takes it: a shell in the home
+    /// folder that runs what is typed, and an agent listed as the Mac's
+    /// Cherry lists its own.
+    @Test func aSessionStartedFromThePhoneRunsOnTheMac() async throws {
+        let identity = try Loopback.authorizedIdentity()
+        let connection = try await SSHMacConnector(identity: identity).connect(to: try Loopback.endpoint())
+        let shell = try await connection.create(NewSession(folder: "~", program: .terminal))
+        #expect(shell.kind == .terminal)
+        #expect(shell.isRunning)
+        try await connection.send([.text("echo started-on-the-phone; exit"), .enter], to: shell.id)
+        #expect(try await eventually {
+            try await connection.sessions().first { $0.id == shell.id }?.isRunning != true
+        })
+
+        // No `claude` on the private host's PATH: its login shell says so
+        // and the session ends, but it was the Mac's kind of agent tab.
+        let agent = try await connection.create(NewSession(folder: "/", program: .claude, message: "Fix the tests"))
+        #expect(agent.kind == .agent("Claude"))
+        #expect(agent.title == "Fix the tests")
+        #expect(agent.projectRoot == "/")
+        await connection.disconnect()
+    }
+
+    /// A photo attached on the phone, kept by the Mac's `cherry host upload`
+    /// in the private HOME's cache.
+    @Test func anAttachmentIsKeptOnTheMacAndItsPathAnswered() async throws {
+        let identity = try Loopback.authorizedIdentity()
+        let connection = try await SSHMacConnector(identity: identity).connect(to: try Loopback.endpoint())
+        let bytes = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let path = try await connection.upload(bytes, name: "IMG 0001.jpg")
+        #expect(path.hasPrefix(try Loopback.value("HOME")))
+        #expect(path.contains("/Library/Caches/cherry-host/uploads/"))
+        #expect(path.hasSuffix("/IMG_0001.jpg"))
+        #expect(FileManager.default.contents(atPath: path) == bytes)
+        try? FileManager.default.removeItem(atPath: (path as NSString).deletingLastPathComponent)
+        await connection.disconnect()
+    }
+
     /// A network gone quiet: the Mac's `cherry host control` is stopped
     /// (SIGSTOP), so the connection stays open and nothing answers.
     @Test func aMacThatStopsAnsweringIsDisconnected() async throws {

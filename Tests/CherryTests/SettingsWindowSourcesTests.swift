@@ -142,18 +142,22 @@ private func ratioText(_ ratio: Double) -> String {
         .sidebarTerminalPathDisplayMode: "Repo focused",
         .projectColorDisplayMode: "Accent",
         .sidebarBackgroundDepth: "8 %",
+        .peekSidebarOnCommandHold: "On",
         .lightTerminalThemeName: "Alabaster",
         .darkTerminalThemeName: "Afterglow",
         .minimumContrast: ratioText(1.15),
         .fontSize: "14 pt",
         .cursorBlink: "On",
+        .quickViewFiles: "On",
         .notifyWhenBackgroundProgramNeedsInput: "On",
         .notifyWhenBackgroundProgramFinishes: "Off",
         .noticeBackgroundSessionsAtLaunch: "On",
         .terminalBell: "Beep",
+        .workerNotifications: "Never",
         .persistLocalSessions: "On",
         .localSessionsOnQuit: "Ask",
         .closeTabsOnCleanExit: "On",
+        .resumePrograms: "On",
         .defaultEditorID: "Automatic",
     ]
     #expect(Set(texts.keys) == Set(TerminalSettings.Setting.allCases))
@@ -200,11 +204,13 @@ private func ratioText(_ ratio: Double) -> String {
     ])
     #expect(Setting.interfacePage.map(\.title) == [
         "Color scheme", "Paths in the sidebar", "Project colors", "Sidebar contrast",
+        "Show a hidden sidebar while ⌘ is held",
     ])
     #expect(Setting.notificationsPage.map(\.title) == [
         "Notify me when a background program needs me",
         "Notify me when a background program finishes",
         "Tell me about background sessions when Cherry opens",
+        "Notify me about workers",
         "Bell",
     ])
 }

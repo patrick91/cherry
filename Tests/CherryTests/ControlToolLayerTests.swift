@@ -336,6 +336,51 @@ private func controlToolLayerProcess(id: String = controlToolLayerAgentID, kind:
     let features = project.structured?.objectValue?["features"]
     #expect(features == .object(["todosEnabled": .bool(true)]))
 
+    // A subscription's processes are `process_ids` in the text, as subscribe
+    // takes them, not snake case's `process_i_ds`; structured content and the
+    // wire keep `processIDs`.
+    let subscription = SubscriptionInfo(
+        subscriptionID: "sub-1",
+        subscriberProcessID: nil,
+        processIDs: [controlToolLayerAgentID],
+        subAgents: false,
+        events: [.done],
+        outputPattern: nil,
+        wake: false,
+        wakeUnavailableReason: nil,
+        createdAt: Date(timeIntervalSince1970: 0),
+        cursor: 0,
+        pendingEvents: 0
+    )
+    let subscribing = ControlToolLayerRecorder { request in
+        if case .listSubscriptions = request {
+            return CherryControlResponse(result: .listSubscriptions(ListSubscriptionsResult(subscriptions: [subscription])))
+        }
+        return CherryControlResponse(result: .subscribe(SubscribeResult(subscription: subscription, watching: [])))
+    }
+    for (name, arguments) in [
+        ("subscribe", ["process_ids": JSONValue.array([.string(controlToolLayerAgentID)])]),
+        ("list_subscriptions", [:]),
+    ] {
+        let listed = await CherryToolLayer.call(name: name, arguments: arguments, caller: CherryToolCaller(), transport: subscribing)
+        #expect(!listed.isError, "\(name): \(listed.text)")
+        #expect(listed.text.contains(#""process_ids":["\#(controlToolLayerAgentID)"]"#), "\(name): \(listed.text)")
+        #expect(!listed.text.contains("process_i_ds"), "\(name): \(listed.text)")
+        let structured = String(decoding: try JSONEncoder().encode(try #require(listed.structured)), as: UTF8.self)
+        #expect(structured.contains(#""processIDs":["\#(controlToolLayerAgentID)"]"#), "\(name): \(structured)")
+    }
+    let subscribed = await CherryToolLayer.call(
+        name: "subscribe",
+        arguments: ["process_ids": .array([.string(controlToolLayerAgentID)])],
+        caller: CherryToolCaller(),
+        transport: subscribing
+    )
+    let structured = try #require(subscribed.structured)
+    #expect(try JSONDecoder().decode(SubscribeResult.self, from: JSONEncoder().encode(structured)).subscription == subscription)
+    let wire = String(decoding: try JSONEncoder().encode(subscription), as: UTF8.self)
+    #expect(wire.contains(#""processIDs":["\#(controlToolLayerAgentID)"]"#), "\(wire)")
+    #expect(try JSONDecoder().decode(SubscriptionInfo.self, from: Data(wire.utf8)) == subscription)
+
     // Cherry's error, with its details.
     let refusing = ControlToolLayerRecorder { _ in
         CherryControlResponse(error: CherryControlError(
@@ -431,6 +476,49 @@ private func controlToolLayerProcess(id: String = controlToolLayerAgentID, kind:
     let status = ControlToolLayerRecorder(answer: answering)
     _ = await CherryToolLayer.call(name: "get_status", arguments: ["project_root": .string("/explicit")], caller: caller, transport: status)
     #expect(status.requests == [.scoped(.init(projectRoot: "/caller", request: .listTerminals))])
+}
+
+/// A spawn's relative `working_directory` is the caller's own directory's
+/// (`cherry spawn agent claude --working-directory ../app-fix`), joined
+/// and left for the server to resolve; it stays relative, for the server
+/// to take from the project's folder, when the caller's directory is
+/// unknown or the call names another Mac's project.
+@Test func controlToolLayerTakesARelativeWorkingDirectoryFromTheCallersDirectory() async {
+    func spawnDirectory(
+        _ name: String,
+        _ arguments: [String: JSONValue],
+        caller: CherryToolCaller = CherryToolCaller(projectRoot: "/work/app", workingDirectory: "/work/app/Sources")
+    ) async -> String?? {
+        let recorder = ControlToolLayerRecorder()
+        _ = await CherryToolLayer.call(name: name, arguments: arguments, caller: caller, transport: recorder)
+        for request in recorder.requests {
+            if case .spawnProcess(let spawn) = request { return .some(spawn.workingDirectory) }
+            if case .scoped(let scoped) = request, case .spawnProcess(let spawn) = scoped.request {
+                return .some(spawn.workingDirectory)
+            }
+        }
+        return nil
+    }
+    let worker: [String: JSONValue] = ["name": .string("claude"), "task": .string("Fix it")]
+    func agent(_ directory: String) -> [String: JSONValue] {
+        worker.merging(["working_directory": .string(directory)]) { $1 }
+    }
+
+    #expect(await spawnDirectory("spawn_agent", worker) == .some(nil))
+    #expect(await spawnDirectory("spawn_agent", agent("../../app-fix")) == "/work/app/Sources/../../app-fix")
+    #expect(await spawnDirectory("spawn_agent", agent(" /work/app-fix ")) == "/work/app-fix")
+    #expect(await spawnDirectory("spawn_agent", agent("~/app-fix")) == "~/app-fix")
+    #expect(await spawnDirectory("spawn_agent", agent("  ")) == .some(nil))
+    // A terminal's is taken the same way.
+    #expect(await spawnDirectory("spawn_process", ["kind": .string("terminal"), "working_directory": .string("web")])
+        == "/work/app/Sources/web")
+    // No directory to start from: the server takes the project's folder.
+    #expect(await spawnDirectory("spawn_agent", agent(".worktrees/fix"), caller: CherryToolCaller(projectRoot: "/work/app"))
+        == ".worktrees/fix")
+    // Another Mac's project: the caller's directory is not one of its folders.
+    let device = "device:11111111-1111-1111-1111-111111111111:/Users/me/app"
+    #expect(await spawnDirectory("spawn_agent", agent("../app-fix").merging(["project_root": .string(device)]) { $1 })
+        == "../app-fix")
 }
 
 @Test func controlToolLayerBindsOnlyForACallerWithASession() async {
@@ -621,6 +709,59 @@ private func controlToolLayerProcess(id: String = controlToolLayerAgentID, kind:
     #expect(refused.isError)
     #expect(refused.text.contains("not_agent_process"))
     #expect(lookup.requests.count == 1)
+}
+
+/// send_agent_message names the reply watch Cherry made while the agent's
+/// turn goes on (its wait timed out, or it did not wait), and not once its
+/// wait saw the turn end.
+@Test func controlToolLayerSendNamesTheReplyWatchOnlyWhileTheTurnGoesOn() async {
+    let agent = controlToolLayerProcess()
+    let output = TerminalOutputResult(terminalID: agent.id, startLine: 0, endLineExclusive: 1, totalLines: 1, lines: ["…"])
+    func sending(waitReason: ProcessIdleWaitReason) -> ControlToolLayerRecorder {
+        ControlToolLayerRecorder { request in
+            switch request {
+            case .getProcessStatus:
+                return CherryControlResponse(result: .getProcessStatus(ProcessStatusResult(process: agent)))
+            case .sendProcessInput:
+                return CherryControlResponse(result: .sendProcessInput(SendProcessInputResult(
+                    processID: agent.id, sentBytes: 6, output: nil, replyWatchSubscriptionID: "mon-abc"
+                )))
+            default:
+                return CherryControlResponse(result: .waitForProcessIdle(WaitForProcessIdleResult(
+                    process: agent, reason: waitReason, observedNewOutput: true,
+                    sinceOutputVersion: 0, outputVersion: 1, lastOutputAt: nil, output: output
+                )))
+            }
+        }
+    }
+    let caller = CherryToolCaller(boundProcessID: controlToolLayerAgentID)
+    let timedOut = await CherryToolLayer.call(
+        name: "send_agent_message", arguments: ["message": .string("Review it")], caller: caller,
+        transport: sending(waitReason: .timedOut)
+    )
+    #expect(timedOut.text.contains(#""reply_watch":{"#), "\(timedOut.text)")
+    #expect(timedOut.text.contains(#""subscription_id":"mon-abc""#), "\(timedOut.text)")
+    #expect(timedOut.text.contains("end your turn now rather than poll, then read it with cherry events mon-abc"), "\(timedOut.text)")
+
+    let noWait = await CherryToolLayer.call(
+        name: "send_agent_message", arguments: ["message": .string("Review it"), "wait_for_idle": .bool(false)], caller: caller,
+        transport: sending(waitReason: .idle)
+    )
+    #expect(noWait.text.contains(#""subscription_id":"mon-abc""#), "\(noWait.text)")
+
+    let answered = await CherryToolLayer.call(
+        name: "send_agent_message", arguments: ["message": .string("Review it")], caller: caller,
+        transport: sending(waitReason: .idle)
+    )
+    #expect(!answered.isError)
+    #expect(!answered.text.contains("reply_watch"), "\(answered.text)")
+
+    // Optional on the wire: an answer without it (an app that predates it)
+    // decodes.
+    let older = try? JSONDecoder().decode(
+        SendProcessInputResult.self, from: Data(#"{"processID":"a","sentBytes":1}"#.utf8)
+    )
+    #expect(older?.replyWatchSubscriptionID == nil && older?.sentBytes == 1)
 }
 
 @Test func controlToolLayerWhoamiNamesTheCallerAndItsScope() async {
@@ -886,4 +1027,25 @@ private func controlToolLayerProcess(id: String = controlToolLayerAgentID, kind:
     )
     #expect(add.requests == [.addProject(.init(path: "~/x", device: "patmini", create: true, open: nil))])
     #expect(CherryToolLayer.clientTimeout(for: "add_project", arguments: [:]) == 45)
+
+    // preview_files is unscoped too (files are the caller's Mac's), and a
+    // relative path is the caller's own directory's.
+    let preview = ControlToolLayerRecorder(answer: answering)
+    _ = await CherryToolLayer.call(
+        name: "preview_files",
+        arguments: [
+            "paths": .array([.string("shot.png"), .string(" /abs/a.pdf "), .string("~/b.txt"), .string("file:///c.png")]),
+            "open": .bool(true),
+        ],
+        caller: CherryToolCaller(projectRoot: "/mine", workingDirectory: "/Users/me/app/web"), transport: preview
+    )
+    #expect(preview.requests == [.previewFiles(.init(
+        paths: ["/Users/me/app/web/shot.png", "/abs/a.pdf", "~/b.txt", "file:///c.png"], message: nil, open: true
+    ))])
+    let unplaced = ControlToolLayerRecorder(answer: answering)
+    _ = await CherryToolLayer.call(
+        name: "preview_files", arguments: ["paths": .array([.string("shot.png")])], caller: CherryToolCaller(), transport: unplaced
+    )
+    #expect(unplaced.requests == [.previewFiles(.init(paths: ["shot.png"]))])
+    #expect(CherryToolLayer.clientTimeout(for: "preview_files", arguments: [:]) == 45)
 }

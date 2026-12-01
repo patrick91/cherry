@@ -127,6 +127,40 @@ Screens:
   wait on you come first, then those an agent works in, each by name;
   quiet ones fold at the end and open in place. Filters keep the agents
   that need you, or those working. Pull to refresh.
+- **New session:** the inbox's compose button (and No sessions' New
+  Session) starts a session on a connected Mac, as a new tab there would:
+  pick the Mac, one of its projects (the inbox's, then Home, or another
+  folder) and Claude, Codex, Pi, Amp or a terminal, and write the agent's
+  first message; Start opens its conversation. `MacConnection.create`
+  sends the host's `create` (`NewSessionLaunch`): the user's login shell
+  runs the agent with the message as its one argument (`"$SHELL" -l -i -c
+  "exec 'claude' '…'"`, as the Mac app's tabs run agents; Amp's
+  interactive mode takes none, so it starts empty), owned `Cherry` and
+  tagged as the Mac app tags its tabs (`cherry.tab`, `cherry.kind`,
+  `cherry.agent`, `cherry.project`, `cherry.launch`), so the Mac's Cherry
+  lists it in Background Sessions and opens it in a tab. The session is
+  named after the message's first line. A Mac whose gateway predates it
+  answers `not_allowed`, which says to update Cherry there.
+- **Attachments:** the composer's "+" (an agent's session, and New
+  Session's first message) adds photos (an iPhone's HEIC, or one over 2048
+  px, as a JPEG) or files, up to 10, 64 MB each. Sending keeps each on the
+  Mac first (`MacConnection.upload`, `cherry host upload NAME` with the
+  bytes on standard input, which the gateway allows for a plain name:
+  `~/Library/Caches/cherry-host/uploads/<uuid>/<name>`, private, gone
+  after 7 days), then types the message with each path on a line of its
+  own, which every agent opens. The conversation shows those lines as
+  file chips (`Attachments.split`), or as the picture when this phone sent
+  it (`SentImages`: a copy kept on the phone by its Mac path, 7 days),
+  else as the picture read back from the Mac. A Mac whose Cherry predates
+  it says to update Cherry there.
+- **Pictures the agent shows:** paths of pictures and PDFs an agent's
+  message or tool call names (`SharedFiles`: a Markdown image, a path in
+  its text, `cherry preview`, a screenshot a tool saved; absolute, `~/…`
+  or relative to the session's folder; at most 4 a row, each under the
+  last row that names it) show as previews (a PDF's first page) that open
+  in Quick Look. Each is read from the Mac with `MacConnection.file`
+  (`cherry host file ID PATH`), which hands over only a picture or PDF the
+  session's conversation names, or an upload (Host/README.md).
 - **Session:** for an agent, its conversation by default: what the Mac's
   `cherry host transcript` reads from the agent's own session (Claude Code,
   Codex, Pi, Amp; Host/README.md), followed every 2 s (5 s for Amp) from
@@ -187,6 +221,8 @@ nowhere else:
 - `-screen terminal:demo-codex`
 - `-screen terminal-fit:demo-claude`
 - `-screen macs`
+- `-screen new-session` (the inbox with New Session open)
+- `-demoAttachment YES` starts the composer with a picture attached
 
 `-demoDropAfter <seconds>` makes the Demo Mac drop each connection that long
 after it opened, to show reconnecting. `-pairing <cherry-mobile://pair?…>`

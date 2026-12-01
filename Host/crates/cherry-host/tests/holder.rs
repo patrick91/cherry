@@ -347,16 +347,14 @@ fn a_holder_refused_for_good_waits_for_another_host_and_exits_once_its_session_h
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     let id = Uuid::new_v4().to_string();
     // Not beside the socket: an entry there would have the holder dial
-    // again.
+    // again. Its output keeps coming, so the holder is often writing when
+    // a daemon refuses it and hangs up: the refusal still counts.
     let go = state.join("go");
     let (mut holder, mut daemon) = hold(
         &sandbox,
         &state,
         &id,
-        &format!(
-            "while [ ! -e '{}' ]; do sleep 0.02; done; exit 7",
-            go.display()
-        ),
+        &format!("while [ ! -e '{}' ]; do echo x; done; exit 7", go.display()),
     );
     assert_eq!(link::next(&mut daemon).kind, link::HOLDER_HELLO);
     let manifest = state.join("sessions").join(format!("{id}.json"));

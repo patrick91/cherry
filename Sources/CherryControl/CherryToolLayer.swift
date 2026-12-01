@@ -264,7 +264,7 @@ public enum CherryToolLayer {
             model: stringArgument("model", in: arguments),
             effort: stringArgument("effort", in: arguments),
             title: stringArgument("title", in: arguments),
-            workingDirectory: nil,
+            workingDirectory: workingDirectoryArgument(in: arguments, caller: caller),
             text: message,
             rawBase64: nil,
             submit: message == nil ? nil : true,
@@ -346,7 +346,8 @@ public enum CherryToolLayer {
                 process: status.process,
                 sentBytes: sent.sentBytes,
                 output: sent.output,
-                wait: nil
+                wait: nil,
+                replyWatch: sent.replyWatchSubscriptionID.map(MCPReplyWatch.init)
             ))
         }
 
@@ -366,11 +367,17 @@ public enum CherryToolLayer {
             return value
         }
 
+        // A wait that saw the turn end removed the reply watch.
+        let turnGoesOn: Bool = switch wait.reason {
+        case .idle, .exited, .closed, .agentError: false
+        case .timedOut, .permission, .needsInput, .disconnected: true
+        }
         return try encodedResult(MCPSendAgentMessagePayload(
             process: wait.process,
             sentBytes: sent.sentBytes,
             output: wait.output,
-            wait: wait
+            wait: wait,
+            replyWatch: turnGoesOn ? sent.replyWatchSubscriptionID.map(MCPReplyWatch.init) : nil
         ))
     }
 
@@ -408,6 +415,8 @@ public enum CherryToolLayer {
         // Devices are the caller's Macs, not a project's.
         if case .listDevices = request { return request }
         if case .addProject = request { return request }
+        // Files are the caller's Mac's, whichever project it works in.
+        if case .previewFiles = request { return request }
 
         if let projectRoot = explicitProjectRoot(in: arguments) ?? trimmedProjectRoot(caller.projectRoot) {
             return .scoped(.init(projectRoot: projectRoot, request: request))
@@ -497,7 +506,10 @@ public enum CherryToolLayer {
         case "list_projects":
             return .listProjects
         case "open_project":
-            return .openProject(.init(projectRoot: try requiredString("project_root", in: arguments)))
+            return .openProject(.init(
+                projectRoot: try requiredString("project_root", in: arguments),
+                focus: boolArgument("focus", in: arguments)
+            ))
         case "list_devices":
             return .listDevices
         case "add_project":
@@ -505,6 +517,13 @@ public enum CherryToolLayer {
                 path: try requiredString("path", in: arguments),
                 device: stringArgument("device", in: arguments),
                 create: boolArgument("create", in: arguments),
+                open: boolArgument("open", in: arguments),
+                focus: boolArgument("focus", in: arguments)
+            ))
+        case "preview_files":
+            return .previewFiles(.init(
+                paths: try stringArrayArgument("paths", in: arguments)?.map { pathArgument($0, caller: caller) } ?? [],
+                message: stringArgument("message", in: arguments),
                 open: boolArgument("open", in: arguments)
             ))
         case "get_project_status":
@@ -627,7 +646,7 @@ public enum CherryToolLayer {
                 model: stringArgument("model", in: arguments),
                 effort: stringArgument("effort", in: arguments),
                 title: stringArgument("title", in: arguments),
-                workingDirectory: stringArgument("working_directory", in: arguments),
+                workingDirectory: workingDirectoryArgument(in: arguments, caller: caller),
                 text: stringArgument("text", in: arguments),
                 rawBase64: stringArgument("raw_base64", in: arguments),
                 submit: boolArgument("submit", in: arguments),
@@ -753,6 +772,8 @@ public enum CherryToolLayer {
         case .listDevices(let payload):
             return try encodedResult(payload)
         case .addProject(let payload):
+            return try encodedResult(payload)
+        case .previewFiles(let payload):
             return try encodedResult(payload)
         case .getProjectStatus(let payload):
             return try encodedResult(payload)
@@ -893,6 +914,7 @@ public enum CherryToolLayer {
     private static func jsonString<Payload: Encodable>(_ payload: Payload) throws -> String {
         let encoder = agentFacingEncoder()
         encoder.keyEncodingStrategy = .convertToSnakeCase
+        encoder.userInfo[.cherrySnakeCaseKeys] = true
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(payload)
         return String(decoding: data, as: UTF8.self)
@@ -915,6 +937,45 @@ public enum CherryToolLayer {
 
     private static func stringArgument(_ key: String, in arguments: [String: JSONValue]) -> String? {
         arguments[key]?.stringValue
+    }
+
+    /// A spawn's `working_directory` as its caller means it: a relative
+    /// path is the caller's own directory's (`cherry spawn agent claude
+    /// --working-directory ../app-fix`), joined, not resolved (the server
+    /// takes `.` and `..` out and checks the folder). Left relative, for the
+    /// server to take from the project's folder, when the caller's directory
+    /// is unknown or the call names another Mac's project (`device`), whose
+    /// folders the caller's directory is not one of.
+    private static func workingDirectoryArgument(in arguments: [String: JSONValue], caller: CherryToolCaller) -> String? {
+        guard let path = stringArgument("working_directory", in: arguments)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .nilIfEmpty
+        else {
+            return nil
+        }
+        guard !path.hasPrefix("/"), !path.hasPrefix("~"),
+              explicitProjectRoot(in: arguments).map(ProjectLocation.isRemoteKey) != true,
+              let base = caller.workingDirectory?.nilIfEmpty, base.hasPrefix("/")
+        else {
+            return path
+        }
+        return base.hasSuffix("/") ? base + path : base + "/" + path
+    }
+
+    /// A path of the caller's Mac as the caller means it: a relative one is
+    /// its own directory's (`cherry preview shot.png`), joined, not
+    /// resolved; left as it is when that directory is unknown (the app
+    /// then looks from the caller's tab), and absolute, `~` and `file:`
+    /// paths as they are.
+    private static func pathArgument(_ path: String, caller: CherryToolCaller) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("/"), !trimmed.hasPrefix("~"), !trimmed.hasPrefix("$"),
+              !trimmed.lowercased().hasPrefix("file:"),
+              let base = caller.workingDirectory?.nilIfEmpty, base.hasPrefix("/")
+        else {
+            return trimmed
+        }
+        return base.hasSuffix("/") ? base + trimmed : base + "/" + trimmed
     }
 
     /// A whole number, also when the client sent it as one with a
@@ -1157,9 +1218,9 @@ public enum CherryToolLayer {
             // (2 s), then `wait_ms`.
             let waitMilliseconds = min(max(intArgument("wait_ms", in: arguments) ?? 0, 0), 5_000)
             return TimeInterval(waitMilliseconds) / 1_000 + 20
-        case "add_project":
-            // Making and resolving the folder over the device's SSH
-            // connection, which may have to log in first.
+        case "add_project", "preview_files":
+            // Making and resolving the folder, or looking at the files, over
+            // the device's SSH connection, which may have to log in first.
             return 45
         case "spawn_agent", "spawn_process", "send_process_input":
             // Input waits until it reached the program: a persistent-session
@@ -1282,6 +1343,20 @@ private struct MCPSendAgentMessagePayload: Codable {
     let sentBytes: Int
     let output: TerminalOutputResult?
     let wait: WaitForProcessIdleResult?
+    /// The agent's turn goes on, and Cherry watches it for the caller.
+    let replyWatch: MCPReplyWatch?
+}
+
+/// send_agent_message's `reply_watch`: the subscription that wakes the
+/// caller when the agent's turn ends (`SendProcessInputResult`).
+private struct MCPReplyWatch: Codable {
+    let subscriptionID: String
+    let note: String
+
+    init(subscriptionID: String) {
+        self.subscriptionID = subscriptionID
+        note = "Its turn goes on. When it ends (or the agent asks something) and you are idle, Cherry types a line naming \(subscriptionID) into your tab: end your turn now rather than poll, then read it with cherry events \(subscriptionID). A wait of yours that sees the turn end (cherry wait) removes it."
+    }
 }
 
 /// get_status: the socket the caller uses (none when the transport has no

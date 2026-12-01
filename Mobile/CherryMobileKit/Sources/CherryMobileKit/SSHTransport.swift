@@ -139,9 +139,21 @@ final class SSHConnection: Sendable {
         return session
     }
 
-    /// Runs `command` without a PTY to its end, its standard input closed.
-    func run(_ command: String, timeout: Duration = .seconds(20)) async throws -> SSHCommandResult {
+    /// Runs `command` without a PTY to its end, with `input` as its
+    /// standard input, then closed.
+    func run(_ command: String, input: Data = Data(), timeout: Duration = .seconds(20)) async throws -> SSHCommandResult {
         let session = try await session(command: command)
+        var offset = input.startIndex
+        while offset < input.endIndex {
+            let end = input.index(offset, offsetBy: 64 * 1_024, limitedBy: input.endIndex) ?? input.endIndex
+            do {
+                try await session.write(Data(input[offset..<end]))
+            } catch {
+                await session.close()
+                throw error
+            }
+            offset = end
+        }
         await session.closeInput()
         let timedOut = NIOLockedValueBox(false)
         let timer = Task {

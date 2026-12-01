@@ -29,13 +29,14 @@ enum SettingsSidebarItems {
         }
     }
 
-    /// Each agent's letters on its gray tile; "Off" for a disabled one.
+    /// Each agent's tile (its CLI's logo and colors, or letters on gray);
+    /// "Off" for a disabled one.
     static func agents(_ agents: [AgentToolDefinition]) -> [SettingsSidebarItem] {
         agents.map { agent in
             SettingsSidebarItem(
                 route: .agent(agent.id),
                 title: agent.name,
-                tile: .agent(letters: letters(for: agent)),
+                tile: tile(for: agent),
                 isOff: !agent.enabled
             )
         }
@@ -56,14 +57,16 @@ enum SettingsSidebarItems {
         }
     }
 
-    /// The letters on an agent's tile: its CLI's ("Cl", "Cx"), or the first
-    /// two letters of a custom agent's name.
-    static func letters(for agent: AgentToolDefinition) -> String {
+    /// An agent's tile: its CLI's logo (the one its tabs show) in that
+    /// CLI's colors, or the first two letters of a custom agent's name on
+    /// the agents' gray.
+    static func tile(for agent: AgentToolDefinition) -> SettingsTileStyle {
         if let brand = AgentToolBrand.detect(name: agent.name, commandLine: agent.commandLine) {
-            return brand.fallbackLabel
+            let glyph: SettingsTileStyle.Glyph = brand.logoResourceName.map { .logo($0) } ?? .letters(brand.fallbackLabel)
+            return .agent(glyph, brand: brand)
         }
         let letters = agent.name.filter { $0.isLetter || $0.isNumber }.prefix(2)
-        return letters.prefix(1).uppercased() + letters.dropFirst()
+        return .agent(.letters(letters.prefix(1).uppercased() + letters.dropFirst()))
     }
 }
 
@@ -178,7 +181,15 @@ struct SettingsSidebar: View {
     }
 
     var body: some View {
-        Group {
+        // The field stands above the list, not over it: in an inset, the
+        // rows scrolled under it and showed through it and the title bar.
+        VStack(spacing: 0) {
+            SettingsSidebarSearchField(text: $search.text, focusRequest: search.focusRequest) { command in
+                search.handle(command)
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 4)
+            .padding(.bottom, 8)
             if search.isSearching {
                 let tiles = resultTiles()
                 SettingsSearchResultsList(search: search) { route in
@@ -187,14 +198,6 @@ struct SettingsSidebar: View {
             } else {
                 pageList
             }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            SettingsSidebarSearchField(text: $search.text, focusRequest: search.focusRequest) { command in
-                search.handle(command)
-            }
-            .padding(.horizontal, 10)
-            .padding(.top, 4)
-            .padding(.bottom, 8)
         }
         // What the results read changed: they follow, once per turn.
         .onReceive(rowsChanged) { _ in search.scheduleRowsRefresh() }

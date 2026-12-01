@@ -23,11 +23,11 @@ install -d "$HOME/.local/bin"
 install -m 755 Host/target/release/cherry Host/target/release/cherry-host "$HOME/.local/bin/"
 ```
 
-The build requires Rust/Cargo 1.85 or later (the workspace's `rust-version`), a
+The build requires Rust/Cargo 1.89 or later (the workspace's `rust-version`), a
 C/C++ toolchain, Git, curl, tar, and network access for dependencies. On macOS,
 install the Xcode command-line tools; on Debian/Ubuntu, install
 `build-essential git curl xz-utils`. The VT build script
-downloads checksum-pinned Zig 0.17.0 and builds a pinned Ghostty revision as a
+downloads checksum-pinned Zig 0.17.1 and builds a pinned Ghostty revision as a
 ReleaseSafe library. See [the VT dependency notes](vendor/ghostty-vt/README.md)
 for revision, stamp, and toolchain overrides. `Scripts/build-host-vt` accepts a
 Rust target triple for the library. On Linux the complete host build and
@@ -244,17 +244,29 @@ its descendants, from `ps`):
   for each of its processes, which names its session
   (`projects/<folder>/<session>.jsonl`). A record whose `startedAt` is more
   than two minutes from when the process started is a gone process's.
-- Codex (a process named `codex`): the rollout in
-  `~/.codex/sessions/YYYY/MM/DD/` (`CODEX_HOME`) whose `session_meta` names
-  the session's folder (its `cwd` or its shell's `pwd`) and that was created
-  first since the process started, else (a resumed session) written last.
+- Codex (a process named `codex`): the rollout (`~/.codex/sessions/YYYY/MM/DD/
+  rollout-*.jsonl`, `CODEX_HOME`) the session's processes have open (Codex
+  writes its own with `--no-daemon`, which Cherry gives every Codex it
+  starts; `proc_pidinfo` on macOS, `/proc/<pid>/fd` on Linux), else (a Codex
+  writing through its shared app server) the one in any day's folder whose
+  `session_meta` names the session's folder (its `cwd` or its shell's `pwd`)
+  and that was created first since the process started, else (a resumed
+  session) written last. Never a subagent's (`source` an object,
+  `parent_thread_id`): Codex's reviewer keeps its own rollout, open in the
+  same process.
 - Pi (`pi`): the same rule over `~/.pi/agent/sessions/--<folder>--/`
   (`PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR`).
 - Amp (`amp`): the thread whose log in `~/.cache/amp/logs/threads/` names the
   process (`"pid":PID`), written last; the conversation comes from
   `amp threads export`, as Amp keeps it on its server.
 
-A session's `cherry.agent` tag stands in for a program that runs the agent
+An agent that has written no conversation yet (Claude Code and Codex write
+theirs with the first message, Claude Code its record a moment after it
+starts) has an empty one, with no `session_id`, rather than "no conversation
+found", so a client keeps reading and sees it fill. Cherry asks `--locate`
+while an agent tab runs for the conversation it resumes should the system end
+the program (docs/specs/multiplexer-default.md › An agent's conversation). A
+session's `cherry.agent` tag stands in for a program that runs the agent
 under another name. The output is `{"agent", "session_id", "path", "title",
 "cursor", "reset", "more_before", "entries"}`; each entry has a `kind`
 (`user`, `assistant`, `tool`, `tool_result`, `note`), an `id` and, but for
@@ -285,6 +297,34 @@ the SSH master connection listening at `PATH` (`-o ControlPath=PATH`, next to
 at most 100 bytes, without spaces, quotes, backslashes, `=`, `${` or control
 characters. The Mac app passes the master connection it keeps per SSH
 destination.
+
+`cherry host mobile-gateway` is the forced command of the keys the Mac app
+adds for Cherry for iOS (`restrict,pty,command="'<cherry>' host
+mobile-gateway" <key> cherry-mobile <name>`, docs/specs/mobile-pairing.md).
+sshd runs it whatever the phone asks, with the phone's command line in
+`SSH_ORIGINAL_COMMAND`, and it runs, as this same `cherry`, only what Cherry
+for iOS sends: `host control --no-start`, which then relays only `list`,
+`subscribe`, `ping`, `screen`, `send_input` and `create` and answers any other request
+`not_allowed` itself (`--allow-requests`, hidden); `host attach ID
+--detach-key none --client-id mobile-…`; and `host transcript ID [--limit N]
+[--after CURSOR]`, each with `--expected-host-id` if given, and `host
+upload NAME` (a plain file name), which keeps standard input in
+`uploads/` of this user's cache (0700, a 0600 file, at most 64 MiB, kept 7
+days) and prints `{"path": …}`: what Cherry for iOS attaches to a message;
+and `host file ID PATH` (PATH absolute or `~/…`, no `..`), which prints a
+picture or PDF (PNG, JPEG, GIF, WebP, HEIC or PDF by its first bytes, a
+regular file of at most 32 MiB) only when it is one of the uploads or the
+session's agent conversation (`host transcript`'s latest 2000 entries)
+names it, whole, as it is, from `~/` or relative to the session's folder or
+the one its program reported (`shared.rs`): the pictures the conversation
+in Cherry for iOS shows. The phone's
+locator (`/bin/sh -c SCRIPT cherry-mobile …`) is answered with this
+`cherry`'s path and never run. The program the phone names is ignored; any
+other command, option, a shell or a subsystem is refused (exit 1, "this key
+reaches only Cherry's sessions"). It reads the command line as the phone
+quotes it, single-quoted words, and refuses anything a shell would
+interpret. Attaching still types into a session, and a terminal session runs
+what it types: the key reaches Cherry's sessions, not a login.
 
 Multiple terminals can attach to the same session and type into it. Each
 receives the same output; closing one leaves the others connected. `attach`
@@ -2130,7 +2170,7 @@ Scripts/build-host-vt
 cargo fmt --manifest-path Host/Cargo.toml --all -- --check
 Scripts/host-notices --check
 cargo clippy --manifest-path Host/Cargo.toml --locked --workspace --all-targets -- -D warnings
-cargo +1.85.0 check --manifest-path Host/Cargo.toml --locked --workspace --all-targets
+cargo +1.89.0 check --manifest-path Host/Cargo.toml --locked --workspace --all-targets
 cargo test --manifest-path Host/Cargo.toml --locked --workspace -- --test-threads=1
 cargo build --manifest-path Host/Cargo.toml --locked --bins
 cargo test --manifest-path Host/Cargo.toml --locked -p cherry-cli --test real_host -- --ignored --test-threads=1
@@ -2289,7 +2329,7 @@ then shuts its daemon down and kills any `cherry-host serve` or `hold` still
 using its socket.
 
 Two GitHub workflows are configured. `host.yml` runs the Rust commands above on
-macOS 15 arm64, Ubuntu 24.04 x86_64, and Ubuntu 24.04 arm64 (the Rust 1.85
+macOS 15 arm64, Ubuntu 24.04 x86_64, and Ubuntu 24.04 arm64 (the Rust 1.89
 check, the workspace's `rust-version`, on Ubuntu x86_64 only), plus a job that
 runs `Scripts/test-host-ssh`. `app.yml`, on macOS 26, builds the Rust helpers
 (`Scripts/build-host debug`), runs `python3 Scripts/test_cherry_private_host.py`

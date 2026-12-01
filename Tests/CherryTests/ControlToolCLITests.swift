@@ -66,6 +66,8 @@ private let cliTab = "3F2A0B4C-1D2E-4F50-8A6B-7C8D9E0F1A2B"
          ["name": .string("claude"), "task": .string("Add logout"), "project_root": .string("/Users/me/auth")]),
         (["spawn", "agent", "claude", "--schema", #"{"type":"object"}"#], "spawn_agent",
          ["name": .string("claude"), "result_schema": .object(["type": .string("object")])]),
+        (["spawn", "agent", "claude", "--task", "Fix it", "--working-directory", "../app-fix"], "spawn_agent",
+         ["name": .string("claude"), "task": .string("Fix it"), "working_directory": .string("../app-fix")]),
         (["spawn", "terminal", "npm test"], "spawn_process", ["kind": .string("terminal"), "text": .string("npm test")]),
         (["spawn", "command", "dev"], "spawn_process", ["kind": .string("command"), "name": .string("dev")]),
         (["start", cliTab], "start_process", ["process_id": .string(cliTab)]),
@@ -117,6 +119,8 @@ private let cliTab = "3F2A0B4C-1D2E-4F50-8A6B-7C8D9E0F1A2B"
         (["project", "open", "/Users/someone/app"], "open_project", ["project_root": .string("/Users/someone/app")]),
         (["project", "open", "~/app", "--device", "patmini"], "open_project",
          ["project_root": .string("~/app"), "device": .string("patmini")]),
+        (["project", "open", "/Users/someone/app", "--focus"], "open_project",
+         ["project_root": .string("/Users/someone/app"), "focus": .bool(true)]),
         (["project", "add", "~/code/app", "--device", "patmini", "--create"], "add_project",
          ["path": .string("~/code/app"), "device": .string("patmini"), "create": .bool(true)]),
         (["project", "add", "/Users/someone/app", "--open", "false"], "add_project",
@@ -124,6 +128,8 @@ private let cliTab = "3F2A0B4C-1D2E-4F50-8A6B-7C8D9E0F1A2B"
         (["project", "add", "/Users/someone/app", "--no-open"], "add_project",
          ["path": .string("/Users/someone/app"), "open": .bool(false)]),
         (["devices"], "list_devices", [:]),
+        (["preview", "shot.png", "src/main.swift:12", "--message", "The render", "--open"], "preview_files",
+         ["paths": .array([.string("shot.png"), .string("src/main.swift:12")]), "message": .string("The render"), "open": .bool(true)]),
         (["spawn", "agent", "claude", "--device", "patmini", "--project-root", "~/app"], "spawn_agent",
          ["name": .string("claude"), "device": .string("patmini"), "project_root": .string("~/app")]),
         (["spawn", "terminal", "df -h", "--device", "patmini", "--project-root", "~/app"], "spawn_process",
@@ -270,11 +276,11 @@ private let cliTab = "3F2A0B4C-1D2E-4F50-8A6B-7C8D9E0F1A2B"
 
 @Test func ControlToolCLIGuideAndSkill() throws {
     let guide = CherryCLIGuide.guide
-    #expect(guide.utf8.count < 6_500, "\(guide.utf8.count) bytes")
+    #expect(guide.utf8.count < 6_700, "\(guide.utf8.count) bytes")
     for fact in [
         "cherry task report", "--awaiting-approval", "cherry answer", "<<'EOF'", "cherry task cancel TASK --close", "never your\nCLI's own subagents",
         "cherry devices", "cherry project add ~/app --device NAME", "--device NAME --project-root", "cherry spawn terminal CMD --device NAME",
-        "cherry ls --project-root ROOT", "cherry project ls",
+        "cherry ls --project-root ROOT", "cherry project ls", "cherry preview PATH…", "only if they asked",
     ] {
         #expect(guide.contains(fact), "\(fact)")
     }
@@ -489,6 +495,73 @@ private func runCommand(_ request: RunCommandRequest, on server: CherryControlSe
     #expect(deviceOnly.exitCode == 1 && deviceOnly.standardError.hasPrefix("invalid_arguments:"), "\(deviceOnly)")
 }
 
+/// The start of a tab's ID finds it, as agents shorten what `cherry ls`
+/// printed: at least its first 8 characters, from any project, once no
+/// tab has that name; when it starts several tabs' IDs nothing is sent.
+@MainActor
+@Test func ControlToolCLIFindsATabByTheStartOfItsID() async throws {
+    let projects = try TwoProjects()
+    defer { projects.stop() }
+    let lead = projects.cloudWindow.addAgentSession(
+        agent: projects.echo, projectRoot: projects.cloud.path, title: "Lead", select: false
+    )
+    let worker = projects.authWindow.addSession(
+        id: try #require(UUID(uuidString: "1F3E3828-1EE9-43AF-909C-5DA99EC4C3F5")), title: "worker", select: false
+    )
+    let twin = projects.cloudWindow.addSession(
+        id: try #require(UUID(uuidString: "ABCDEF01-0000-4000-8000-000000000001")), title: "twin", select: false
+    )
+    let otherTwin = projects.authWindow.addSession(
+        id: try #require(UUID(uuidString: "ABCDEF01-1111-4000-8000-000000000002")), title: "other twin", select: false
+    )
+    projects.caller = lead
+    var sent: [CherryControlRequest] = []
+    projects.server.toolDispatchWillSendForTesting = { sent.append($0) }
+    func run(_ words: [String]) async throws -> RunCommandResult {
+        try await runCommand(.init(arguments: words), on: projects.server)
+    }
+    func shows(_ word: String, _ tab: TerminalSession) async throws {
+        let shown = try await run(["show", word])
+        #expect(shown.exitCode == 0, "\(word): \(shown.standardError)")
+        #expect(shown.standardOutput.contains(tab.id.uuidString), "\(word): \(shown.standardOutput)")
+    }
+
+    // Its first group, in another project; any case, more of it.
+    try await shows("1F3E3828", worker)
+    try await shows("1f3e3828-1ee9", worker)
+    try await shows("ABCDEF01-1", otherTwin)
+    // `process_id` takes it too.
+    let byID = try await run(["tool", "get_process_status", #"{"process_id":"1F3E3828"}"#])
+    #expect(byID.exitCode == 0 && byID.standardOutput.contains(worker.id.uuidString), "\(byID)")
+
+    // Fewer than 8 characters are only a name.
+    let short = try await run(["show", "1F3E382"])
+    #expect(short.exitCode == 1 && short.standardError.hasPrefix("process_not_found:"), "\(short)")
+
+    // Two tabs' IDs start so: refused, and the message goes nowhere.
+    let ambiguous = try await run(["send", "ABCDEF01", "hello"])
+    #expect(ambiguous.exitCode == 1 && ambiguous.standardError.hasPrefix("ambiguous_process_id:"), "\(ambiguous)")
+    #expect(!sent.contains { request in
+        if case .scoped(let scoped) = request, case .sendProcessInput = scoped.request { return true }
+        if case .sendProcessInput = request { return true }
+        return false
+    }, "\(sent)")
+    #expect(twin.id != otherTwin.id)
+
+    // A tab with that name is that tab.
+    let named = projects.cloudWindow.addSession(title: "abcdef01", select: false)
+    try await shows("ABCDEF01", named)
+}
+
+@Test func ControlToolCLITabIDPrefixIsTheStartOfAUUID() {
+    #expect(CherryControlServer.tabIDPrefix("1f3e3828") == "1F3E3828")
+    #expect(CherryControlServer.tabIDPrefix(" 1F3E3828-1EE9-4 ") == "1F3E3828-1EE9-4")
+    #expect(CherryControlServer.tabIDPrefix("1F3E3828-") == "1F3E3828-")
+    for word in ["1F3E382", "1F3E38281EE9", "1F3E3828-1EE9-43AF-909C-5DA99EC4C3F5", "worker12", "1F3E3828 1EE9", ""] {
+        #expect(CherryControlServer.tabIDPrefix(word) == nil, "\(word)")
+    }
+}
+
 // MARK: - End to end
 
 /// The Rust `cherry` against the app's control server: a multi-line message
@@ -543,6 +616,17 @@ private func runCommand(_ request: RunCommandRequest, on server: CherryControlSe
     let removed = try await runCherryCLI(cli, ["skill", "remove", "--agent", "claude", "--json"], environment: environment)
     #expect(removed.status == 0 && removed.output.contains(#""change":"removed""#), "\(removed.output) \(removed.error)")
     #expect(!FileManager.default.fileExists(atPath: skillFolder.path))
+}
+
+/// `cherry preview` at a terminal: each path, where it was found or not.
+@Test func ControlToolCLIPreviewPrintsWhatWasFound() {
+    let text = #"{"files":[{"path":"shot.png","found_path":"/Users/me/app/shot.png","kind":"file"},{"path":"gone.txt"}],"machine":"Studio","opened":false}"#
+    #expect(CherryCLIRunner.render(text, command: ["preview"]) == """
+    Offered in a toast (Studio): /Users/me/app/shot.png
+    not found on Studio: gone.txt
+    """)
+    #expect(CherryCLIGuide.guide.contains("cherry preview PATH…"))
+    #expect(CherrySkill.allowedWords.contains("preview"))
 }
 
 /// `cherry devices` at a terminal: each machine, then its projects' paths.

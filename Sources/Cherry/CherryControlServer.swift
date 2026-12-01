@@ -24,7 +24,10 @@ final class CherryControlServer: @unchecked Sendable {
     /// The chrome state of the window that shows a workspace, never another
     /// window of its project.
     private let chromeStateForWorkspaceProvider: @MainActor (TerminalWorkspace) -> ProjectWindowChromeState?
-    private let openProjectProvider: @MainActor (String) -> Void
+    /// Opens a project's window: forward and key with `focus`, else a
+    /// window that is open stays where it is and one that opens goes
+    /// behind the user's (`ProjectWindowRegistry.openInBackground`).
+    private let openProjectProvider: @MainActor (_ projectRoot: String, _ focus: Bool) -> Void
     private let agentSettings: AgentSettings
     private let serviceDetector: any ServiceDetecting
     /// Services of tabs of other Macs (docs/specs/remote-devices.md, phase 4a).
@@ -68,7 +71,7 @@ final class CherryControlServer: @unchecked Sendable {
             },
             openWorkspacesProvider: { [workspace] },
             chromeStateForWorkspaceProvider: { $0 === workspace ? chromeState : nil },
-            openProjectProvider: { _ in },
+            openProjectProvider: { _, _ in },
             socketURL: socketURL,
             agentSettings: agentSettings,
             serviceDetector: serviceDetector,
@@ -105,7 +108,7 @@ final class CherryControlServer: @unchecked Sendable {
         chromeStateForWorkspaceProvider: @escaping @MainActor (TerminalWorkspace) -> ProjectWindowChromeState? = {
             ProjectWindowRegistry.shared.chromeState(for: $0)
         },
-        openProjectProvider: @escaping @MainActor (String) -> Void = { _ in },
+        openProjectProvider: @escaping @MainActor (_ projectRoot: String, _ focus: Bool) -> Void = { _, _ in },
         socketURL: URL = CherryControlServer.appSocketURL(),
         agentSettings: AgentSettings = .shared,
         serviceDetector: any ServiceDetecting = MacOSServiceDetector(),
@@ -224,6 +227,10 @@ final class CherryControlServer: @unchecked Sendable {
     /// The user's other Macs, for list_devices and add_project: none
     /// unless set (the app sets its store's, `ControlDeviceDirectory.app`).
     @MainActor var deviceDirectory: ControlDeviceDirectory = .none
+
+    /// Shows files an agent shared (preview_files): a toast in its window,
+    /// or Quick View at once; whether the panel opened. Tests record.
+    @MainActor var previewPresenter: @MainActor (QuickViewShare) -> Bool = QuickViewShare.present
 
     private struct DeviceListener {
         var url: URL
@@ -799,6 +806,11 @@ final class CherryControlServer: @unchecked Sendable {
     /// invalid_request, as an app from before control protocol 2 does.
     @MainActor var answersToolRequests = true
 
+    /// How long the first input to an agent this tab just started waits
+    /// for the agent to take over its terminal
+    /// (`TerminalSession.programTookTerminal`); tests lower it.
+    @MainActor var agentTerminalTakeoverWait: TimeInterval = 30
+
     /// Tests: the `toolsDigest` every callTool answers with, in place of the
     /// catalog's (as when the app's tools changed under a running client).
     @MainActor var toolsDigestOverrideForTesting: String?
@@ -980,7 +992,7 @@ final class CherryControlServer: @unchecked Sendable {
             throw CherryControlError(code: "project_not_found", message: "Cherry project is not configured: \(request.projectRoot).")
         }
         let alreadyOpen = openProjectRootsProvider().contains(key)
-        openProjectProvider(key)
+        openProjectProvider(key, request.focus ?? false)
         return OpenProjectResult(projectRoot: key, alreadyOpen: alreadyOpen)
     }
 
@@ -1048,6 +1060,8 @@ final class CherryControlServer: @unchecked Sendable {
             return .init(result: .listDevices(listDevices()))
         case .addProject(let request):
             return .init(result: .addProject(try await addProject(request)))
+        case .previewFiles(let request):
+            return .init(result: .previewFiles(try await previewFiles(request, workspace: workspace)))
         case .getProjectStatus:
             return .init(result: .getProjectStatus(projectStatus(workspace: workspace)))
         case .getPerformanceStatus:
@@ -1189,8 +1203,14 @@ final class CherryControlServer: @unchecked Sendable {
             )
             // A message to a worker waiting for approval is the answer.
             noteRequestInput(to: session)
+            // A message another agent submitted: its turn's end wakes the
+            // caller unless a wait of the caller's sees it.
+            let submitsMessage = request.submit == true && !(request.text ?? "").isEmpty
+            let replyWatch = submitsMessage ? await startReplyWatch(on: session) : nil
             let output = try await lifecycleOutput(for: session, waitMilliseconds: request.waitMilliseconds, lineLimit: request.lineLimit)
-            return .init(result: .sendProcessInput(.init(processID: session.id.uuidString, sentBytes: sentBytes, output: output)))
+            return .init(result: .sendProcessInput(.init(
+                processID: session.id.uuidString, sentBytes: sentBytes, output: output, replyWatchSubscriptionID: replyWatch
+            )))
         case .answerPrompt(let request):
             let session = try resolveProcess(workspace: workspace, processID: request.processID, processName: request.processName)
             return .init(result: .answerPrompt(try await answerPrompt(request, of: session)))
@@ -1555,7 +1575,7 @@ final class CherryControlServer: @unchecked Sendable {
 
         let openRoots = Set(openProjectRootsProvider().map(CherryControl.standardizedProjectRoot))
         let alreadyOpen = openRoots.contains(CherryControl.standardizedProjectRoot(projectRoot))
-        openProjectProvider(projectRoot)
+        openProjectProvider(projectRoot, request.focus ?? false)
 
         return OpenProjectResult(projectRoot: projectRoot, alreadyOpen: alreadyOpen)
     }
@@ -1668,7 +1688,7 @@ final class CherryControlServer: @unchecked Sendable {
             alreadyAdded = added.alreadyAdded
         }
         let opens = request.open ?? true
-        if opens { openProjectProvider(key) }
+        if opens { openProjectProvider(key, request.focus ?? false) }
         return AddProjectResult(
             projectRoot: key, device: device.name, path: resolvedPath,
             created: created, alreadyAdded: alreadyAdded, opened: opens
@@ -1878,6 +1898,13 @@ final class CherryControlServer: @unchecked Sendable {
                     return (tab, other)
                 }
             }
+            // No tab has that name: the start of a tab's ID (`cherry send
+            // 1F3E3828 …`, how agents shorten what `cherry ls` printed).
+            if let prefix = Self.tabIDPrefix(requestedName),
+               let resolved = try uniqueSession(withIDPrefix: prefix, workspace: workspace) {
+                mcpControlDebugLog("resolved process selector=name:\(requestedName) session=\(resolved.session.id.uuidString) kind=\(resolved.session.kind.rawValue) name=\(self.processName(for: resolved.session)) by its ID's start")
+                return resolved
+            }
             throw CherryControlError(code: "process_not_found", message: "No Cherry process exists with name \(requestedName).")
         }
         guard matches.count == 1 else {
@@ -1885,6 +1912,52 @@ final class CherryControlServer: @unchecked Sendable {
         }
         mcpControlDebugLog("resolved process selector=name:\(requestedName) session=\(session.id.uuidString) kind=\(session.kind.rawValue) name=\(self.processName(for: session))")
         return (session, workspace)
+    }
+
+    /// Where a spawned terminal or agent of the project `projectRoot` (its
+    /// key) starts (`working_directory`), as the Mac that runs it names it,
+    /// or nil for the workspace's default. The tool layer made a relative
+    /// path the caller's own directory's when it could; one still relative
+    /// is the project folder's. `.` and `..` are taken out by name, as `cd`
+    /// does. On This Mac the folder must exist (an agent in a worktree the
+    /// caller has not made yet would start somewhere else); another Mac's
+    /// host expands `~` and `~/…` and refuses a missing folder when the tab
+    /// starts.
+    static func spawnWorkingDirectory(_ requested: String?, projectRoot: String?) throws -> String? {
+        guard let requested = requested?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty else {
+            return nil
+        }
+        let onThisMac = projectRoot.map { !ProjectLocation.isRemoteKey($0) } ?? true
+        if !onThisMac, requested == "~" || requested.hasPrefix("~/") {
+            return requested
+        }
+        var path = onThisMac ? (requested as NSString).expandingTildeInPath : requested
+        if path.hasPrefix("~") {
+            throw CherryControlError(
+                code: "invalid_working_directory",
+                message: "working_directory \(requested): no such home folder. Pass an absolute path."
+            )
+        }
+        if !path.hasPrefix("/") {
+            guard let base = projectRoot.map(ProjectLocation.launchPath(forKey:)), base.hasPrefix("/") else {
+                throw CherryControlError(
+                    code: "invalid_working_directory",
+                    message: "working_directory \(requested) is relative and the window has no folder: pass an absolute path."
+                )
+            }
+            path = base + "/" + path
+        }
+        path = URL(fileURLWithPath: path, isDirectory: true).standardized.path
+        if onThisMac {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw CherryControlError(
+                    code: "invalid_working_directory",
+                    message: "No folder at \(path). Make it first (a worktree: git worktree add \(path) -b BRANCH), then spawn."
+                )
+            }
+        }
+        return path
     }
 
     /// The new process, the bytes of its first input that reached it, and
@@ -1914,7 +1987,11 @@ final class CherryControlServer: @unchecked Sendable {
             guard request.model == nil, request.effort == nil else {
                 throw CherryControlError(code: "invalid_process_request", message: "Model and effort overrides are only valid for agent processes.")
             }
-            session = workspace.addSession(title: request.title, workingDirectory: request.workingDirectory, select: false)
+            session = workspace.addSession(
+                title: request.title,
+                workingDirectory: try Self.spawnWorkingDirectory(request.workingDirectory, projectRoot: workspace.projectRoot),
+                select: false
+            )
             agent = nil
         case .agent:
             guard let projectRoot = workspace.projectRoot else {
@@ -1925,12 +2002,14 @@ final class CherryControlServer: @unchecked Sendable {
                 throw CherryControlError(code: "agent_not_launchable", message: "Agent '\(resolvedAgent.name)' is not launchable.")
             }
             let agentDefinition = try agentDefinition(resolvedAgent, overridingModel: request.model, effort: request.effort)
+            let workingDirectory = try Self.spawnWorkingDirectory(request.workingDirectory, projectRoot: workspace.projectRoot)
             let parent = try spawnParent(from: request.parentAgentID, workspace: workspace)
             // Checked (its schema too) before anything is spawned.
             let taskPlan = try prepareTaskSpawn(request, parentAgentID: parent.owner, workspace: workspace)
             session = workspace.addAgentSession(
                 agent: agentDefinition,
                 projectRoot: projectRoot,
+                workingDirectory: workingDirectory,
                 title: request.title ?? taskPlan?.label,
                 parentAgentID: parent.tab,
                 select: false
@@ -1964,8 +2043,10 @@ final class CherryControlServer: @unchecked Sendable {
         let text = task != nil ? "" : request.text
         let submit = task != nil ? true : request.submit
         if (text != nil || request.rawBase64 != nil || submit == true), let agent {
-            if task != nil {
-                await waitForTaskKickoffReadiness(session: session, agent: agent)
+            if task != nil || text != nil {
+                // A kickoff or a first message: once the agent shows its
+                // composer, on a screen still for a second.
+                await waitForAgentComposerReadiness(session: session, agent: agent)
             } else {
                 await waitForAgentInitialInputReadiness(session: session, agent: agent)
             }
@@ -1997,6 +2078,14 @@ final class CherryControlServer: @unchecked Sendable {
                     sentBytes = 0
                 }
                 typingLock?.release(session.id)
+                // Typed is not sent: a first message is watched until its
+                // turn starts, and gets its Enter again when its CLI
+                // dropped it (`watchFirstMessage`), as a kickoff does.
+                if task == nil, inputError == nil, sentBytes > 0, let message = text, request.rawBase64 == nil,
+                   input.submit || input.payload.last == 0x0d || input.payload.last == 0x0a,
+                   shouldDeferInitialInput(for: agent) {
+                    watchFirstMessage(message, into: session, workspace: workspace, typedAt: typedSince)
+                }
             } else {
                 sentBytes = 0
             }
@@ -2274,6 +2363,8 @@ final class CherryControlServer: @unchecked Sendable {
         )
 
         func result(reason: ProcessIdleWaitReason) async -> WaitForProcessIdleResult {
+            // What the caller saw is no news to its monitors.
+            callerSawWaitEnd(of: session, reason: reason)
             // The loop read only the host's last lines: the output (and its
             // line numbers) comes from the whole history.
             await session.refreshContentFromHostIfNeeded()
@@ -2456,6 +2547,7 @@ final class CherryControlServer: @unchecked Sendable {
             guard workspace.sessions.count > 1 else {
                 throw CherryControlError(code: "last_process", message: "Cherry cannot close the last remaining process.")
             }
+            callerClosed([session])
             workspace.close(session, intent: .mcpClose)
             return
         }
@@ -2470,8 +2562,10 @@ final class CherryControlServer: @unchecked Sendable {
             guard workspace.sessions.count > descendants.count + 1 else {
                 throw CherryControlError(code: "last_process", message: "Cherry cannot close the last remaining process.")
             }
+            callerClosed([session] + descendants)
             workspace.closeAgentGroup(session, intent: .mcpClose)
         case .promoteSubAgents:
+            callerClosed([session])
             workspace.close(session, intent: .mcpClose)
         }
     }
@@ -2715,7 +2809,60 @@ final class CherryControlServer: @unchecked Sendable {
                 return (session, openWorkspace)
             }
         }
+        if let prefix = Self.tabIDPrefix(terminalID),
+           let resolved = try uniqueSession(withIDPrefix: prefix, workspace: workspace) {
+            return resolved
+        }
         throw CherryControlError(code: "terminal_not_found", message: "No Cherry terminal exists with id \(terminalID).")
+    }
+
+    /// The fewest characters of a tab's ID that find it: its first group,
+    /// as agents shorten the IDs `cherry ls` prints. Fewer could find
+    /// another tab than the one meant, which would get its input.
+    nonisolated static let minimumTabIDPrefixLength = 8
+
+    /// `text` as the start of a tab's ID (`1F3E3828`, `1f3e3828-1ee9`),
+    /// uppercased: at least `minimumTabIDPrefixLength` characters shaped
+    /// as a UUID's start. Nil for anything else, a whole UUID included.
+    nonisolated static func tabIDPrefix(_ text: String) -> String? {
+        let prefix = text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let shape = "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"
+        guard prefix.count >= minimumTabIDPrefixLength, prefix.count < shape.count else { return nil }
+        for (character, expected) in zip(prefix, shape) {
+            guard expected == "-" ? character == "-" : character.isHexDigit else { return nil }
+        }
+        return prefix
+    }
+
+    /// The one tab, in any window the caller may reach, whose ID starts
+    /// with `prefix` (`tabIDPrefix`); nil when none does. Throws when
+    /// several do: the caller says which with more of the ID.
+    @MainActor
+    private func uniqueSession(
+        withIDPrefix prefix: String,
+        workspace: TerminalWorkspace
+    ) throws -> (session: TerminalSession, workspace: TerminalWorkspace)? {
+        // A caller on another Mac finds only its Mac's sessions, as
+        // `findSessionWithWorkspace` does.
+        let device = Self.remoteDevice
+        let windows = [workspace] + openWorkspacesProvider() + ProjectWindowRegistry.shared.workspacesByProjectRoot().map(\.workspace)
+        var seen = Set<ObjectIdentifier>()
+        var matches: [(session: TerminalSession, workspace: TerminalWorkspace)] = []
+        for window in windows {
+            for session in window.sessions
+            where session.id.uuidString.hasPrefix(prefix)
+                && (device.map { Self.isSession(session, in: window, onDevice: $0) } ?? true)
+                && seen.insert(ObjectIdentifier(session)).inserted {
+                matches.append((session, window))
+            }
+        }
+        guard matches.count <= 1 else {
+            throw CherryControlError(
+                code: "ambiguous_process_id",
+                message: "\(matches.count) Cherry tabs have IDs starting with \(prefix); give more of the ID."
+            )
+        }
+        return matches.first
     }
 
     /// The window a request scoped to `rawProjectRoot` goes to: of a
@@ -3290,8 +3437,13 @@ final class CherryControlServer: @unchecked Sendable {
         try await deliver(enter, raw: false, to: session, alreadySent: sent)
         sent += enter.count
         mcpControlDebugLog("answer_prompt session=\(session.id.uuidString) option=\(option.number) bytes=\(sent)")
+        // The answered turn goes on: its end wakes the caller.
+        let replyWatch = await startReplyWatch(on: session)
         let output = try await lifecycleOutput(for: session, waitMilliseconds: request.waitMilliseconds, lineLimit: request.lineLimit)
-        return AnswerPromptResult(processID: session.id.uuidString, prompt: prompt, answered: option, sentBytes: sent, output: output)
+        return AnswerPromptResult(
+            processID: session.id.uuidString, prompt: prompt, answered: option, sentBytes: sent, output: output,
+            replyWatchSubscriptionID: replyWatch
+        )
     }
 
     /// The menu answer_prompt answers, read now: from the agent's screen (its
@@ -3391,23 +3543,24 @@ final class CherryControlServer: @unchecked Sendable {
         return " (it reports: \"\(message.prefix(300))\")"
     }
 
-    /// How long a task's first kickoff waits, after the agent's usual
-    /// readiness, for its composer on a still screen.
-    static let taskKickoffComposerWait: TimeInterval = 6
+    /// How long a task's first kickoff, or a spawn's first message, waits
+    /// after the agent's usual readiness for its composer on a still
+    /// screen.
+    static let agentComposerWait: TimeInterval = 6
 
-    /// Before a task's first kickoff into a CLI Cherry knows: its usual
-    /// readiness (its startup prompt answered) with a full second of a
-    /// still screen, then until it shows its composer on a screen still for
-    /// a second (at most `taskKickoffComposerWait` more). A CLI can show its
-    /// composer before it takes input (Claude Code while its MCP servers
-    /// load), so the kickoff is checked after it is typed too
-    /// (`checkKickoff`).
+    /// Before a task's first kickoff or a spawn's first message into a CLI
+    /// Cherry knows: its usual readiness (its startup prompt answered) with
+    /// a full second of a still screen, then until it shows its composer on
+    /// a screen still for a second (at most `agentComposerWait` more). A
+    /// CLI can show its composer before it takes input (Claude Code while
+    /// its MCP servers load), so what was typed is checked afterwards too
+    /// (a kickoff by `checkKickoff`, a message by `watchFirstMessage`).
     @MainActor
-    private func waitForTaskKickoffReadiness(session: TerminalSession, agent: AgentToolDefinition) async {
+    private func waitForAgentComposerReadiness(session: TerminalSession, agent: AgentToolDefinition) async {
         guard shouldDeferInitialInput(for: agent) else { return }
         await waitForDeferredAgentInputReadiness(session: session, quietInterval: 1)
         let key = AgentScreenActivity.agentKey(name: agent.name, commandLine: agent.commandLine)
-        let deadline = Date().addingTimeInterval(Self.taskKickoffComposerWait)
+        let deadline = Date().addingTimeInterval(Self.agentComposerWait)
         while Date() < deadline {
             switch session.state {
             case .disconnected where session.isPersistentLocalSession && session.isRunning, .launching, .live:
@@ -3431,6 +3584,15 @@ final class CherryControlServer: @unchecked Sendable {
         }
     }
 
+    /// The first input to an agent this tab just started waits until the
+    /// agent took over its terminal (`TerminalSession.programTookTerminal`,
+    /// at most `agentTerminalTakeoverWait` once its session exists; not when
+    /// Cherry cannot tell), then until its output is quiet for
+    /// `quietInterval` (at most 6 s more, 2.5 s when it shows nothing),
+    /// answering its startup prompt (trust this folder) at most twice.
+    /// Typed earlier, a message goes through the terminal's line editing:
+    /// the CLI later finds it in its composer with its Enter turned into a
+    /// newline, unsent.
     @MainActor
     private func waitForDeferredAgentInputReadiness(session: TerminalSession, quietInterval: TimeInterval = 0.75) async {
         var startedAt = Date()
@@ -3442,6 +3604,8 @@ final class CherryControlServer: @unchecked Sendable {
         var acknowledgedStartupPromptCount = 0
         var awaitingOutputAfterAcknowledgementVersion: Int?
         var startupPromptSearchStartLine = 0
+        var takeoverDeadline: Date?
+        var awaitedTakeover = false
 
         while true {
             switch session.state {
@@ -3462,6 +3626,28 @@ final class CherryControlServer: @unchecked Sendable {
                 continue
             }
             await session.refreshContentFromHostIfNeeded(maximumAge: session.hostContentPollInterval, recentOnly: true)
+
+            // The agent has not taken over its terminal yet (its login
+            // shell runs, or it loads): wait for it, then for the rest
+            // from then on.
+            let deadline = takeoverDeadline ?? startedAt.addingTimeInterval(agentTerminalTakeoverWait)
+            takeoverDeadline = deadline
+            if session.programTookTerminal == false {
+                if Date() < deadline {
+                    awaitedTakeover = true
+                    try? await Task.sleep(for: .milliseconds(50))
+                    continue
+                }
+                if awaitedTakeover {
+                    SessionLog.notice("[agent] \(session.id.uuidString) did not take over its terminal in \(Int(agentTerminalTakeoverWait)) s: its first input goes anyway")
+                    awaitedTakeover = false
+                    startedAt = Date()
+                }
+            } else if awaitedTakeover {
+                SessionLog.debug("[agent] \(session.id.uuidString) took over its terminal after \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) s")
+                awaitedTakeover = false
+                startedAt = Date()
+            }
 
             if let outputVersion = awaitingOutputAfterAcknowledgementVersion,
                session.outputVersion > outputVersion {

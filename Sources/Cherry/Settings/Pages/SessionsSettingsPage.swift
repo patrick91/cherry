@@ -23,6 +23,8 @@ struct SessionsSettingsPage: View, SettingsPageContent {
     /// Whether a This Mac window is open for Open Persistent Sessions…
     /// (`tracksPersistentSessionsAvailability`).
     @State private var canShowPersistentSessions = false
+    /// The menu bar panel lists only agents (`MenuBarPanelFilter`).
+    @AppStorage(MenuBarPanelFilter.agentsOnlyKey) private var menuBarAgentsOnly = false
 
     init(
         settings: TerminalSettings = .shared,
@@ -57,6 +59,7 @@ struct SessionsSettingsPage: View, SettingsPageContent {
             hostSection
             persistentSessionsSection
             tabsSection
+            ProgramResumeSettingsSection(settings: settings)
             backgroundSessionsSection
             SettingsPageFooter(caption: Self.footerCaption) {
                 VStack(alignment: .trailing, spacing: 3) {
@@ -246,6 +249,11 @@ struct SessionsSettingsPage: View, SettingsPageContent {
                 }
             }
 
+            SettingsItem(id: .sessionsMenuBarAgentsOnly, Self.menuBarAgentsOnlyTitle, help: Self.menuBarAgentsOnlyHelp) {
+                Toggle(Self.menuBarAgentsOnlyTitle, isOn: $menuBarAgentsOnly)
+                    .settingsSwitch()
+            }
+
             SettingsListItem(opens: { Self.showBackgroundNotifications(navigator) }) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Notifications for background sessions")
@@ -326,6 +334,8 @@ struct SessionsSettingsPage: View, SettingsPageContent {
     static let onQuitHelp = "What happens to running sessions when you quit or close a project window. “Don't ask again” in that question sets this too. A log out, restart or shut down never asks."
     static let closeTabHelp = "When a terminal's shell exits with status 0, its tab closes, and the window closes with its last tab. A failed exit keeps the tab open. Command and agent tabs stay open."
     static let backgroundHelp = "Sessions of tabs and windows you closed that keep running. Open or end them from Background Sessions in the menu bar."
+    static let menuBarAgentsOnlyTitle = "Show only agents in the menu bar"
+    static let menuBarAgentsOnlyHelp = "The menu bar lists agents and leaves out background terminals and commands. Shells that run nothing are never listed."
     static let backgroundNotificationsHelp = "When a background program needs you or finishes, and the notice when Cherry opens."
     static let footerCaption = "Sessions on SSH hosts always keep running when you close a tab, close a window or quit."
     static let persistentSessionsNeedAWindow = "Open a project window on This Mac first."
@@ -372,6 +382,15 @@ struct SessionsSettingsPage: View, SettingsPageContent {
                 value: terminal.valueText(.closeTabsOnCleanExit)
             ),
             SettingsSearchRow(
+                id: .sessionsResumePrograms,
+                route: .page(.sessions),
+                section: "Resume programs",
+                title: TerminalSettings.Setting.resumePrograms.title,
+                help: ProgramResumeSettingsSection.automaticHelp,
+                keywords: ["resume", "restore", "restart", "osc 7577", "trust", "rules", "claude", "codex", "nvim"],
+                value: terminal.valueText(.resumePrograms)
+            ),
+            SettingsSearchRow(
                 id: .sessionsBackground,
                 route: .page(.sessions),
                 section: "Background sessions",
@@ -379,6 +398,14 @@ struct SessionsSettingsPage: View, SettingsPageContent {
                 help: backgroundHelp,
                 keywords: ["detached", "end all", "show list"],
                 value: backgroundSessionsTitle(count: background.count, running: background.runningCount)
+            ),
+            SettingsSearchRow(
+                id: .sessionsMenuBarAgentsOnly,
+                route: .page(.sessions),
+                section: "Background sessions",
+                title: menuBarAgentsOnlyTitle,
+                help: menuBarAgentsOnlyHelp,
+                keywords: ["menu bar", "agents", "filter", "hide terminals", "panel"]
             ),
         ]
     }
@@ -411,4 +438,5 @@ extension SettingsRowID {
     static let sessionsPersistLocal: Self = "sessions.persistLocal"
     static let sessionsOnQuit: Self = "sessions.onQuit"
     static let sessionsCloseTabOnExit: Self = "sessions.closeTabOnExit"
+    static let sessionsMenuBarAgentsOnly: Self = "sessions.menuBarAgentsOnly"
 }

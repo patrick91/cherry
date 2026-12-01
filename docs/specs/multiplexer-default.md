@@ -1511,8 +1511,10 @@ differs from the design above.
   bar, the menu, MCP `restart_process` or `start_process`) creates a new
   session for the same tab id in the tab's saved directory (or where it
   started, or its project, when that is gone), with the same shell, command
-  or agent command, started fresh; `claude --continue` is not used, since
-  several agents may share a directory. Any start clears `systemSessionEnd`.
+  or agent command, started fresh, except an agent whose CLI still has its
+  conversation, whose bar says **Resume** and whose start resumes it (see
+  below); `claude --continue` is never used, since several agents may share
+  a directory. Any start clears `systemSessionEnd`.
   Until then it is saved with `systemEnd` and no binding
   (`WorkspaceSessionRecord.systemEnd`; older builds ignore the field and
   drop the tab), and comes back ended at every launch, whatever the
@@ -1525,6 +1527,47 @@ differs from the design above.
   A command with auto-start is started in its tab by auto-start, and one
   with auto-restart restarts by its policy (`showSystemSessionEnd`), as for
   a restored command whose session ended.
+
+  **An agent's conversation** (`AgentConversations.swift`,
+  `TerminalSession.conversationToResume`). An agent tab whose command is a
+  plain `claude` or `codex` of options only (`AgentConversationResume`: no
+  prompt, subcommand, unknown option's value, or option of Claude Code's
+  that picks the session itself) and whose program the system ended (this
+  rule, without an `exitStatus`; or its holder died while Cherry ran,
+  `HostSessionEnd.isHolderLost`) resumes the conversation Cherry last knew
+  of (`prepareConversationResume`): the bar says **Resume**, and the next
+  start (the bar, the menu, Restart All, MCP) runs `claude … --resume <id>`
+  or `codex … resume <id>` (Codex takes its options before the subcommand),
+  with Cherry's flags after it when they apply (`commandWithAgentFlags`);
+  one start takes it, and a start that resumes nothing clears the tab's
+  conversation.
+
+  Cherry learns the conversation while the program runs, from the Mac it
+  runs on: `cherry host transcript <session> --locate` there (Host/README.md
+  › transcript), the lookup Cherry for iPhone shows conversations by, so the
+  two never disagree (`AgentConversationLocator`: This Mac's bundled
+  `cherry` with the helpers' environment; a device's install's `cherry`
+  over its ssh, its master while it is up; the tab's own `CLAUDE_CONFIG_DIR`
+  and `CODEX_HOME` go with the ask). A tab asks `delay` (3 s) after its
+  session is bound (a launch, a restore, an adoption), after a line is
+  submitted (a first message, `/clear`, `/new`, `/resume`) and after its
+  program reports a turn starting or ending, at most every `interval` (5 s;
+  a device's 15 s); an answer with no `session_id` (no first message yet,
+  another agent, a Mac that could not be asked) changes nothing. The answer
+  is saved with the tab (`WorkspaceSessionRecord.agentConversation`, two
+  strings, which older builds ignore). Nothing is asked once the program
+  ended, so a device that cannot be reached still resumes. Only the app's
+  windows ask (`SessionBackendPolicy.agentConversations`). Attached
+  sessions, Pi and any other agent start fresh.
+
+  **A device that restarted while Cherry ran.** Its daemon starts again
+  and reports the sessions whose holders it found killed (`lost_sessions`;
+  `HostControl` keeps every list's, `PersistentHostSessions.reportedLost`).
+  An open tab of that device whose session its host no longer lists and
+  reported lost ends as a restored one would (`TerminalSession.lostWithItsMac`
+  in `finishPersistentProgram`): "Ended when Studio restarted", naming no
+  session (it is saved so, `systemEnd` `hostRestart`), its agent with
+  Resume. A session gone without that report ends as before.
 
   The first time a window's restores bring such tabs back in a run (not tabs
   saved ended), a toast (`ProjectWindowToast.systemEndedTabs`, unprompted:

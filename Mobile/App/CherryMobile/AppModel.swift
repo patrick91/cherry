@@ -121,6 +121,7 @@ final class AppModel {
         guard !started else { return }
         started = true
         loadDeviceKey()
+        Task.detached(priority: .background) { SentImages.prune() }
         watchNetwork()
         if let offer = launch.pairing.flatMap(PairingOffer.init(url:)) {
             pairing = PairingRequest(offer: offer)
@@ -290,6 +291,74 @@ final class AppModel {
             throw MacConnectionError.unreachable("not connected")
         }
         return try await connection.transcript(of: key.sessionID, after: cursor, limit: limit)
+    }
+
+    /// Starts a session on the Mac and lists it at once, so its screen
+    /// opens on it before the Mac's event about it arrives.
+    func create(_ session: NewSession, on macID: UUID) async throws -> SessionKey {
+        guard let connection = connections[macID] else {
+            throw MacConnectionError.unreachable("not connected")
+        }
+        let created = try await connection.create(session)
+        if connections[macID] === connection, sessionsByMac[macID]?.contains(where: { $0.id == created.id }) == false {
+            sessionsByMac[macID]?.insert(created, at: 0)
+            mergeSessions()
+        }
+        return created.key
+    }
+
+    /// A picture or PDF the session's agent named, or one of the uploads,
+    /// read from its Mac.
+    func file(of key: SessionKey, path: String) async throws -> Data {
+        guard let connection = connections[key.macID] else {
+            throw MacConnectionError.unreachable("not connected")
+        }
+        return try await connection.file(of: key.sessionID, path: path)
+    }
+
+    /// Keeps the attachments on the Mac, one after another, and returns
+    /// their paths there, in order.
+    func upload(_ attachments: [PickedAttachment], to macID: UUID) async throws -> [String] {
+        guard let connection = connections[macID] else {
+            throw MacConnectionError.unreachable("not connected")
+        }
+        var paths: [String] = []
+        for attachment in attachments {
+            let path = try await connection.upload(attachment.data, name: attachment.name)
+            SentImages.keep(attachment.data, forMacPath: path)
+            paths.append(path)
+        }
+        return paths
+    }
+
+    /// A project folder a new session can start in.
+    struct ProjectFolder: Hashable, Identifiable {
+        /// As the host names it (absolute, as the Mac's Cherry tags its
+        /// sessions), or `~`.
+        var path: String
+        var name: String
+        /// Where it is, `~/…` for the home folder's.
+        var place: String
+
+        var id: String { path }
+
+        static let home = ProjectFolder(path: "~", name: "Home", place: "~")
+    }
+
+    /// The Mac's projects in the inbox's order, then Home.
+    func projectFolders(on macID: UUID) -> [ProjectFolder] {
+        let sessions = sessionsByMac[macID] ?? []
+        var folders = Inbox.projects(of: sessions).compactMap { project -> ProjectFolder? in
+            guard project.root != "~" else { return nil }
+            let session = (project.agents + project.others).first
+            return ProjectFolder(
+                path: session.flatMap { $0.project ?? $0.directory } ?? project.root,
+                name: project.name,
+                place: project.root
+            )
+        }
+        folders.append(.home)
+        return folders
     }
 
     func send(_ keys: [MobileKey], to key: SessionKey) async throws {

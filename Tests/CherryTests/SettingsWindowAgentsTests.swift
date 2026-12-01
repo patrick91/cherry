@@ -13,7 +13,7 @@ private func preset(_ name: String) throws -> AgentToolDefinition {
     try #require(AgentConfiguration.presets.first { $0.name == name })
 }
 
-@Test @MainActor func settingsWindowAgentsListShowsEachAgentWithItsLettersAndTags() throws {
+@Test @MainActor func settingsWindowAgentsListShowsEachAgentWithItsLogoAndTags() throws {
     var gemini = try preset("Gemini")
     gemini.enabled = false
     let agents = [
@@ -27,7 +27,7 @@ private func preset(_ name: String) throws -> AgentToolDefinition {
     let rows = AgentsSettingsPage.listRows(agents)
 
     #expect(rows.map(\.name) == ["Claude", "Codex", "Pi", "Gemini", "Mine"])
-    #expect(rows.map(\.letters) == ["Cl", "Cx", "Pi", "Ge", "Mi"])
+    #expect(rows.map(\.tile.glyph) == [.logo("claude"), .logo("openai"), .logo("pi"), .logo("gemini"), .letters("Mi")])
     #expect(rows.map(\.commandLine) == [
         "claude --dangerously-skip-permissions", "codex --yolo", "pi", "gemini", "my-agent --fast",
     ])

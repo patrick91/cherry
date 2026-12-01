@@ -2561,6 +2561,7 @@ mod tests {
             bracketed_paste: None,
             modify_other_keys: None,
             program_status: Vec::new(),
+            program_resume: None,
             request_id: None,
             ended_by: None,
             holder_log: None,

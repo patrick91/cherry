@@ -210,6 +210,11 @@ struct HostedSessionInfo: Codable, Equatable, Identifiable, Sendable {
     /// none reported anything, and from a host or holder older than the
     /// field (holder link 11).
     let programStatus: [ProgramStatus]
+    /// How to bring the session's program back once the session is gone
+    /// (OSC 7577 program resume, `ProgramResume`), as one of its programs
+    /// reported it; nil when none did, once it exited, and from a host or
+    /// holder older than the field (holder link 12).
+    let programResume: ProgramResume?
     /// The `request_id` of the Create that started the session; nil when
     /// the host does not report it (an older host).
     let requestID: String?
@@ -233,6 +238,7 @@ struct HostedSessionInfo: Codable, Equatable, Identifiable, Sendable {
         case bracketedPaste = "bracketed_paste"
         case modifyOtherKeys = "modify_other_keys"
         case programStatus = "program_status"
+        case programResume = "program_resume"
         case requestID = "request_id"
         case endedBy = "ended_by"
         case holderLog = "holder_log"
@@ -263,6 +269,7 @@ struct HostedSessionInfo: Codable, Equatable, Identifiable, Sendable {
         bracketedPaste: Bool? = nil,
         modifyOtherKeys: Bool? = nil,
         programStatus: [ProgramStatus] = [],
+        programResume: ProgramResume? = nil,
         requestID: String? = nil,
         endedBy: String? = nil,
         holderLog: String? = nil
@@ -291,6 +298,7 @@ struct HostedSessionInfo: Codable, Equatable, Identifiable, Sendable {
         self.bracketedPaste = bracketedPaste
         self.modifyOtherKeys = modifyOtherKeys
         self.programStatus = programStatus
+        self.programResume = programResume
         self.requestID = requestID
         self.endedBy = endedBy
         self.holderLog = holderLog
@@ -324,6 +332,8 @@ struct HostedSessionInfo: Codable, Equatable, Identifiable, Sendable {
             bracketedPaste: try container.decodeIfPresent(Bool.self, forKey: .bracketedPaste),
             modifyOtherKeys: try container.decodeIfPresent(Bool.self, forKey: .modifyOtherKeys),
             programStatus: try container.decodeIfPresent([ProgramStatus].self, forKey: .programStatus) ?? [],
+            // A record this build cannot read is none.
+            programResume: (try? container.decodeIfPresent(ProgramResume.self, forKey: .programResume)) ?? nil,
             requestID: try container.decodeIfPresent(String.self, forKey: .requestID),
             endedBy: try container.decodeIfPresent(String.self, forKey: .endedBy),
             holderLog: try container.decodeIfPresent(String.self, forKey: .holderLog)
@@ -358,6 +368,7 @@ struct HostedSessionInfo: Codable, Equatable, Identifiable, Sendable {
         try container.encodeIfPresent(bracketedPaste, forKey: .bracketedPaste)
         try container.encodeIfPresent(modifyOtherKeys, forKey: .modifyOtherKeys)
         if !programStatus.isEmpty { try container.encode(programStatus, forKey: .programStatus) }
+        try container.encodeIfPresent(programResume, forKey: .programResume)
         try container.encodeIfPresent(requestID, forKey: .requestID)
         try container.encodeIfPresent(endedBy, forKey: .endedBy)
         try container.encodeIfPresent(holderLog, forKey: .holderLog)

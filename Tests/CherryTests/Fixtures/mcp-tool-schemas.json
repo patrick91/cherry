@@ -17,6 +17,9 @@
       },
       "device": {
         "type": "string"
+      },
+      "focus": {
+        "type": "boolean"
       }
     },
     "required": [
@@ -41,6 +44,9 @@
         "type": "boolean"
       },
       "open": {
+        "type": "boolean"
+      },
+      "focus": {
         "type": "boolean"
       }
     },
@@ -507,6 +513,9 @@
       "wait_ms": {
         "type": "integer"
       },
+      "working_directory": {
+        "type": "string"
+      },
       "device": {
         "type": "string"
       }
@@ -619,6 +628,26 @@
       }
     },
     "required": []
+  },
+  {
+    "name": "preview_files",
+    "properties": {
+      "paths": {
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "message": {
+        "type": "string"
+      },
+      "open": {
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "paths"
+    ]
   },
   {
     "name": "send_process_input",

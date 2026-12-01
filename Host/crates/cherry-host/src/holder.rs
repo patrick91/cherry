@@ -29,7 +29,7 @@ use crate::{
     environment,
     link::{self, kind, Frame},
     media::{self, Media},
-    paths, processes, screen, signals,
+    paths, processes, resume, screen, signals,
     stream::{Batch, DisplayStream},
     terminal_thread::{self, Report, TerminalThread},
     watch::DirWatch,
@@ -829,6 +829,8 @@ struct Holder {
     /// The next look at the foreground process, and how many were due.
     foreground_due: Option<Instant>,
     foreground_step: usize,
+    /// Program resume reports (OSC 7577) and the records they made.
+    resume: resume::Resume,
 }
 
 impl Holder {
@@ -875,6 +877,23 @@ impl Holder {
         }
         // Before the child exists, so its exit always wakes us.
         let child_exits = signals::child_exits().context("installing the child-exit handler")?;
+        // The session's own program resume token (never the holder's own,
+        // nor one the client sent); none for a holder running as root.
+        let token = (unsafe { libc::getuid() } != 0)
+            .then(resume::new_token)
+            .flatten();
+        let env: Vec<(Vec<u8>, Vec<u8>)> = env
+            .iter()
+            .filter(|(key, _)| key != resume::TOKEN_VARIABLE.as_bytes())
+            .cloned()
+            .chain(token.iter().map(|token| {
+                (
+                    resume::TOKEN_VARIABLE.as_bytes().to_vec(),
+                    token.as_bytes().to_vec(),
+                )
+            }))
+            .collect();
+        let env = env.as_slice();
         let (master, pid) = spawn(&command, cwd, env, size(cols, rows, cell))?;
         let manifest = paths::Manifest {
             id: id.clone(),
@@ -929,6 +948,7 @@ impl Holder {
                 bracketed_paste: Some(false),
                 modify_other_keys: Some(false),
                 program_status: Vec::new(),
+                program_resume: None,
             },
             receipt,
             master: Some(master),
@@ -967,6 +987,7 @@ impl Holder {
             child_exits,
             foreground_due: None,
             foreground_step: 0,
+            resume: resume::Resume::new(token, pid),
         };
         // The child may not have run its program yet: look again soon.
         holder.sample_foreground();
@@ -1160,6 +1181,15 @@ impl Holder {
         }
     }
 
+    /// The program resume record (OSC 7577) as it is now.
+    fn program_resume(&mut self) {
+        let current = self.resume.current();
+        if self.state.program_resume != current {
+            self.state.program_resume = current.clone();
+            self.info.program_resume = Some(current);
+        }
+    }
+
     /// The program status records (OSC 7501) as they are now.
     fn program_status(&mut self, records: Vec<ProgramStatus>) {
         if self.state.program_status != records {
@@ -1263,6 +1293,19 @@ impl Holder {
         // for a read.
         if self.media.holds_output() {
             drained = !self.media.due(now);
+        }
+        let reports = std::mem::take(&mut output.resume_reports);
+        if !reports.is_empty() {
+            let unix_now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let mut changed = false;
+            for report in &reports {
+                changed |= self.resume.report(report, unix_now);
+            }
+            if changed {
+                self.program_resume();
+            }
         }
         let dropped = self.display.take_dropped_clipboard_writes();
         if dropped > 0 {
@@ -1848,6 +1891,9 @@ impl Holder {
             flushed = link.writer.flush(link.stream.as_raw_fd());
         }
         if !flushed {
+            // The daemon may have said why before it hung up (a refusal
+            // for good, which stops the redials): take what it sent first.
+            self.pump_link();
             self.disconnect();
             return;
         }
@@ -2010,9 +2056,14 @@ impl Holder {
         }
         // A read it waits for times out.
         let media = self.media.deadline().filter(|_| self.media.reading());
-        for due in [self.redial_at, self.foreground_due, media]
-            .into_iter()
-            .flatten()
+        for due in [
+            self.redial_at,
+            self.foreground_due,
+            media,
+            self.resume.deadline(),
+        ]
+        .into_iter()
+        .flatten()
         {
             wait = wait.min(due.saturating_duration_since(now));
         }
@@ -2067,6 +2118,9 @@ impl Holder {
             }
             now = Instant::now();
             self.check_foreground(now);
+            if self.resume.check_owners(now) {
+                self.program_resume();
+            }
             self.flush_link(now);
             if !self.state.running && self.removed {
                 break;

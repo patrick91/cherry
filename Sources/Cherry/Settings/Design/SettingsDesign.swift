@@ -109,8 +109,21 @@ enum SettingsDesign {
         static let agents = "#A855F7"
         static let projects = "#D98E04"
         static let updates = "#22A55B"
-        /// Every agent's letter tile.
+        /// A custom agent's letter tile.
         static let agent = "#55555C"
+
+        /// A known CLI's tile and logo colors, as its own app icon has them
+        /// (Settings only; tabs keep their template logos).
+        static func agent(_ brand: AgentToolBrand) -> (background: String, foreground: String) {
+            switch brand {
+            case .claude: ("#D97757", "#FFFFFF")
+            case .codex: ("#FFFFFF", "#0D0D0D")
+            case .pi: ("#FFFFFF", "#0D0D0D")
+            case .amp: ("#F34E3F", "#FFFFFF")
+            case .openCode: ("#131010", "#FFFFFF")
+            case .gemini: ("#3C7BF6", "#FFFFFF")
+            }
+        }
         /// A project without a color of its own.
         static let projectWithoutColor = "#7C7C84"
     }

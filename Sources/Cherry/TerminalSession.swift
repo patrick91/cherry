@@ -1147,6 +1147,9 @@ final class TerminalWorkspace: ObservableObject {
                 self?.persistentStateChanges.send()
             }
         }
+        for session in sessions where session.programResumeRules == nil {
+            session.programResumeRules = backendPolicy.programResumeRules
+        }
         for session in sessions where session.programDidExit == nil {
             session.programDidExit = { [weak self] session in
                 self?.tabProgramDidExit(session)
@@ -1508,6 +1511,7 @@ final class TerminalWorkspace: ObservableObject {
         id: UUID = UUID(),
         agent: AgentToolDefinition,
         projectRoot: String,
+        workingDirectory: String? = nil,
         title: String? = nil,
         parentAgentID: UUID? = nil,
         select: Bool = true
@@ -1517,13 +1521,18 @@ final class TerminalWorkspace: ObservableObject {
             id: unusedSessionID(id),
             index: agentSessions.count + 1,
             agent: agent,
-            workingDirectory: ProjectLocation.launchPath(forKey: projectRoot),
+            // A folder of the caller's choosing (`spawn_agent`'s
+            // `working_directory`, e.g. a worktree) keeps the project: the
+            // tab stays in this window, nested under its parent, with the
+            // project's CHERRY_PROJECT_ROOT.
+            workingDirectory: workingDirectory ?? ProjectLocation.launchPath(forKey: projectRoot),
             projectRoot: projectRoot,
             title: title,
             parentAgentID: normalizedParentAgentID,
             launchBackend: launchBackend,
             persistentHosting: persistentHostingForNewTab(),
-            agentLaunch: backendPolicy.agentLaunch
+            agentLaunch: backendPolicy.agentLaunch,
+            agentConversations: backendPolicy.agentConversations
         )
         sessions.append(session)
         if select {
@@ -1762,8 +1771,11 @@ final class TerminalWorkspace: ObservableObject {
             adoptingPersistentSession: launch,
             deferredLaunch: deferringLaunch,
             provisionalRestore: provisional,
-            agentLaunch: backendPolicy.agentLaunch
+            agentLaunch: backendPolicy.agentLaunch,
+            agentConversations: backendPolicy.agentConversations
         )
+        session.agentConversation = AgentConversation(record.agentConversation)
+        session.programResume = record.programResume
         if record.hasUnreadNotification == true { session.markUnread() }
         return session
     }
@@ -1815,8 +1827,12 @@ final class TerminalWorkspace: ObservableObject {
             restartOnExit: record.restartOnExit,
             launchBackend: launchBackend,
             persistentHosting: hosting,
-            agentLaunch: backendPolicy.agentLaunch
+            agentLaunch: backendPolicy.agentLaunch,
+            agentConversations: backendPolicy.agentConversations
         )
+        session.agentConversation = AgentConversation(record.agentConversation)
+        session.programResume = record.programResume
+        session.autoResumedAt = record.autoResumedAt
         session.showSystemSessionEnd(end, exitStatus: record.exitStatus)
         if record.hasUnreadNotification == true { session.markUnread() }
         return session
@@ -3192,7 +3208,8 @@ final class TerminalWorkspace: ObservableObject {
         parentAgentID: UUID?,
         launchBackend: TerminalSessionLaunchBackend,
         persistentHosting: PersistentLocalSessions?,
-        agentLaunch: AgentLaunchContext?
+        agentLaunch: AgentLaunchContext?,
+        agentConversations: AgentConversationLocator?
     ) -> TerminalSession {
         let baseTitle = agent.name.isEmpty ? "Agent" : agent.name
         let explicitTitle = requestedTitle?
@@ -3212,7 +3229,8 @@ final class TerminalWorkspace: ObservableObject {
             launchCommand: agent.commandLine,
             launchBackend: launchBackend,
             persistentHosting: persistentHosting,
-            agentLaunch: agentLaunch
+            agentLaunch: agentLaunch,
+            agentConversations: agentConversations
         )
     }
 
@@ -3723,6 +3741,55 @@ final class TerminalSession: ObservableObject, Identifiable {
     private(set) var lastAgentLaunchOutcome: AgentLaunch.Outcome?
     /// The workspace policy's `agentLaunch`: nil adds nothing.
     private let agentLaunch: AgentLaunchContext?
+    /// The workspace policy's `agentConversations`: nil asks nothing, so
+    /// nothing resumes.
+    private let agentConversations: AgentConversationLocator?
+    /// The conversation this agent tab's CLI has (`AgentConversation`),
+    /// saved with the tab: what its session's Mac last said while the
+    /// program ran (`scheduleAgentConversationCapture`). Nil for other
+    /// tabs, until known, and from a launch that starts a new conversation.
+    @Published fileprivate(set) var agentConversation: AgentConversation?
+    /// What the next launch resumes: the conversation of an agent whose
+    /// program the system ended (a restart, a log out, a lost holder,
+    /// `prepareConversationResume`). The ended tab's Restart says Resume;
+    /// one launch takes it (`startShell`).
+    @Published private(set) var conversationToResume: AgentConversation?
+    /// How the tab's program said to bring it back (OSC 7577,
+    /// `ProgramResume`), as This Mac's host last reported it while the
+    /// program ran; saved with the tab. Nil for other tabs, and once the
+    /// program that reported it exited.
+    @Published fileprivate(set) var programResume: ProgramResume?
+    /// What the next launch runs instead of the tab's own command: the
+    /// command of a program the system ended (`prepareConversationResume`).
+    /// The ended tab's Restart says Resume; one launch takes it.
+    @Published private(set) var programToResume: ProgramResume?
+    /// The workspace policy's resume rules
+    /// (`SessionBackendPolicy.programResumeRules`), set as a workspace takes
+    /// the tab: a tab the system ended runs `programToResume` or
+    /// `conversationToResume` by itself when they trust it
+    /// (`resumeAutomaticallyIfTrusted`). Nil resumes nothing by itself.
+    var programResumeRules: (@MainActor () -> ProgramResumeRules)?
+    /// When Cherry last resumed the tab by itself, until that launch ran
+    /// `autoResumeSettleTime`; saved with the tab. A program the system
+    /// ends again before then (a crash, a restart right after) comes back
+    /// with Resume: Cherry never resumes it by itself twice.
+    @Published fileprivate(set) var autoResumedAt: Date?
+    /// Why the ended tab's program was not resumed by itself (Resume's
+    /// help); nil once a launch started.
+    @Published private(set) var autoResumeDeclined: ProgramResumeUntrustedReason?
+    private var autoResumePending = false
+    private var autoResumeLaunching = false
+    static let autoResumeSettleTime: TimeInterval = 10
+    /// This launch's resume file, for a zsh terminal tab's shell to run at
+    /// its first prompt (`ProgramResume.fileEnvironmentKey`).
+    private var launchResumeFile: String?
+    /// Asking for `agentConversation`: one at a time.
+    private var agentConversationCapture: Task<Void, Never>?
+    /// Something changed while it asked: it asks again after.
+    private var agentConversationCaptureAgain = false
+    /// When the last ask finished: they are at least the locator's
+    /// `interval` apart.
+    private var lastConversationCaptureAt: Date?
     private(set) var launchEnvironment: [String: String]
     private(set) var restartOnExit: Bool
     /// Set by the owning workspace: called after a rename, a managed command
@@ -3894,8 +3961,12 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The surface reported its grid (`resize`): a seed no longer applies.
     private var viewportWasReported = false
     /// Tells the user a program finished or needs them while its tab is
-    /// not in front (`TerminalNotificationCenter.postProgramStatus`).
-    private let programStatusNotificationHandler: @MainActor (ProgramStatus, TerminalSession) -> Void
+    /// not in front (`TerminalNotificationCenter.postProgramStatus`; tests
+    /// replace it).
+    var programStatusNotificationHandler: @MainActor (ProgramStatus, TerminalSession) -> Void
+    /// What a worker's notifications say (Settings › Notifications ›
+    /// Workers), read only while this tab is one (`isWorker`).
+    private let workerNotifications: @MainActor () -> WorkerNotifications
     /// The records of output Cherry parses itself (`ingestTerminalMetadata`:
     /// the host-managed path, tests); a persistent tab's host keeps its own.
     private var parsedProgramStatus = ProgramStatusRecords()
@@ -3934,6 +4005,27 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// The program reported `working` when that turn was submitted: a
     /// message the CLI queues behind the running turn.
     private(set) var agentWasWorkingAtLastSubmit = false
+    /// While Cherry types a line of its own into this agent
+    /// (`CherryControlServer.typeCherryLine`: a wake line, a task's
+    /// kickoff or nudge): asks whether the agent still waits on agents at
+    /// work for it (`CherryControlServer.awaitsAgentsAtWork`).
+    private var cherryLineAwaitsAgents: (@MainActor () -> Bool)?
+    /// The latest turn submitted to this agent is a line of Cherry's: its
+    /// `done` is news only once the agent waits on no agent at work, since
+    /// each of those wakes it again when it finishes
+    /// (`notifyProgramStatus`). Nil for a turn the user or another agent
+    /// submitted, and once that turn ended.
+    private var cherryTurnAwaitsAgents: (@MainActor () -> Bool)?
+
+    /// Cherry types a line of its own into this agent until
+    /// `endCherryLine`: the turn its Enter submits is Cherry's.
+    func beginCherryLine(awaitsAgents: @escaping @MainActor () -> Bool) {
+        cherryLineAwaitsAgents = awaitsAgents
+    }
+
+    func endCherryLine() {
+        cherryLineAwaitsAgents = nil
+    }
     private var auxiliaryProcessingSuspensionTask: Task<Void, Never>?
     private var lastContentFingerprint: Int?
     private var pendingMetadataOutput = Data()
@@ -3992,8 +4084,12 @@ final class TerminalSession: ObservableObject, Identifiable {
         deferredLaunch: Bool = false,
         provisionalRestore: Bool = false,
         agentLaunch: AgentLaunchContext? = nil,
+        agentConversations: AgentConversationLocator? = nil,
         programStatusNotificationHandler: @escaping @MainActor (ProgramStatus, TerminalSession) -> Void = { status, session in
             TerminalNotificationCenter.shared.postProgramStatus(status, for: session)
+        },
+        workerNotifications: @escaping @MainActor () -> WorkerNotifications = {
+            TerminalSettings.shared.workerNotifications
         }
     ) {
         self.id = id
@@ -4018,9 +4114,11 @@ final class TerminalSession: ObservableObject, Identifiable {
         self.commandName = commandName
         self.launchCommand = launchCommand?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         self.agentLaunch = agentLaunch
+        self.agentConversations = agentConversations
         self.launchEnvironment = launchEnvironment
         self.restartOnExit = restartOnExit
         self.programStatusNotificationHandler = programStatusNotificationHandler
+        self.workerNotifications = workerNotifications
         self.systemTitle = title
         let processorMaxScrollback = Self.processorMaxScrollback(for: kind, configuredMaxScrollback: maxScrollback)
         let processorBuffer = buffer ?? LiveTerminalOutputBuffer(maxScrollback: processorMaxScrollback)
@@ -4227,6 +4325,24 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// (`NativeInputTranslator`).
     var bracketsAgentMessage: Bool {
         hostReportedSessionInfo?.bracketedPaste ?? true
+    }
+
+    /// Whether the program took over its terminal, as an agent CLI's
+    /// interface does once it reads keys itself: it reported its status,
+    /// or (as its host reports) turned on bracketed paste, the kitty
+    /// keyboard protocol or the alternate screen. False while the host
+    /// reports none of them on: the login shell that starts the CLI, or
+    /// the CLI still loading, leaves the terminal's line editing on, which
+    /// turns an Enter typed then into a newline the CLI later puts in its
+    /// composer, and cuts a line longer than its 1 KiB buffer. Nil when
+    /// Cherry cannot tell: no host report (a native surface, a session
+    /// being created) or a holder that reports none of these modes.
+    var programTookTerminal: Bool? {
+        if reportsProgramStatus { return true }
+        guard let info = hostReportedSessionInfo,
+              info.bracketedPaste != nil || info.kittyKeyboardFlags != nil || info.alternateScreen != nil
+        else { return nil }
+        return info.bracketedPaste == true || (info.kittyKeyboardFlags ?? 0) > 0 || info.alternateScreen == true
     }
 
     func bracketsPaste(_ text: String) -> Bool {
@@ -5557,7 +5673,9 @@ final class TerminalSession: ObservableObject, Identifiable {
             projectRoot: projectRoot,
             processID: id.uuidString,
             agentID: kind == .agent ? id.uuidString : nil,
-            environment: launchEnvironment,
+            environment: launchResumeFile.map {
+                launchEnvironment.merging([ProgramResume.fileEnvironmentKey: $0]) { $1 }
+            } ?? launchEnvironment,
             term: ShellProcessController.preferredTerminfo.term,
             initialSize: viewportSize,
             startupCommand: launchStartupCommand ?? launchCommand
@@ -5571,18 +5689,29 @@ final class TerminalSession: ObservableObject, Identifiable {
     /// `RemoteLaunchSpec`. The log says why an agent did or did not get them.
     /// `outcome` is what was decided, nil when nothing was (not a This Mac
     /// agent's launch, or no context).
-    private func commandWithAgentFlags() -> (command: String?, outcome: AgentLaunch.Outcome?) {
-        guard kind == .agent, let agentLaunch, let launchCommand, hostedAttachment == nil,
-              persistentHosting?.profile.isThisMac ?? true
-        else { return (nil, nil) }
-        let outcome = agentLaunch.outcome(commandLine: launchCommand, processID: id.uuidString)
+    ///
+    /// `resuming`: the conversation this launch resumes
+    /// (`conversationToResume`): the command is then the line that resumes
+    /// it (`AgentConversationResume`), with Cherry's flags when they apply;
+    /// a device's tab's too, to which its launch adds the device's.
+    private func commandWithAgentFlags(resuming conversation: AgentConversation?) -> (command: String?, outcome: AgentLaunch.Outcome?) {
+        guard kind == .agent, let launchCommand, hostedAttachment == nil else { return (nil, nil) }
+        let resumeLine = conversation.flatMap { AgentConversationResume.commandLine(resuming: $0, from: launchCommand) }
+        if let conversation, resumeLine != nil {
+            SessionLog.notice("[agent] tab \(id.uuidString) resumes its \(conversation.cli.executableName) conversation \(conversation.id)")
+        }
+        // Another Mac's launch adds its flags to that line (`RemoteLaunchSpec`).
+        guard persistentHosting?.profile.isThisMac ?? true else { return (resumeLine, nil) }
+        guard let agentLaunch else { return (resumeLine, nil) }
+        let commandLine = resumeLine ?? launchCommand
+        let outcome = agentLaunch.outcome(commandLine: commandLine, processID: id.uuidString)
         switch outcome {
         case .appended(let suffix):
             SessionLog.debug("[agent] tab \(id.uuidString) starts its agent with the cherry CLI's flags:\(suffix)")
-            return (launchCommand + suffix, outcome)
+            return (commandLine + suffix, outcome)
         case .skipped(let reason):
             SessionLog.debug("[agent] tab \(id.uuidString) starts its agent without Cherry's flags: \(reason)")
-            return (nil, outcome)
+            return (resumeLine, outcome)
         }
     }
 
@@ -5669,7 +5798,39 @@ final class TerminalSession: ObservableObject, Identifiable {
         // before this launch.
         startedCurrentProgram = hostedAttachment == nil
             && (persistentHosting == nil || persistentSessionToAdopt == nil)
-        (launchStartupCommand, lastAgentLaunchOutcome) = startedCurrentProgram ? commandWithAgentFlags() : (nil, nil)
+        // A program this launch starts has a new conversation, unless it
+        // resumes the one the system ended (once).
+        // A program that said how to resume it comes back that way, once.
+        let resumingProgram = startedCurrentProgram ? programToResume : nil
+        programToResume = nil
+        if startedCurrentProgram { programResume = nil }
+        let resuming = startedCurrentProgram && resumingProgram == nil ? conversationToResume : nil
+        conversationToResume = nil
+        if startedCurrentProgram, resuming == nil, agentConversation != nil {
+            agentConversation = nil
+        }
+        (launchStartupCommand, lastAgentLaunchOutcome) = startedCurrentProgram
+            ? commandWithAgentFlags(resuming: resuming) : (nil, nil)
+        launchResumeFile = nil
+        if let resumingProgram {
+            startResumedProgram(resumingProgram)
+        }
+        if startedCurrentProgram {
+            let autoResumed = autoResumeLaunching
+            autoResumeDeclined = nil
+            if autoResumed || autoResumedAt != nil {
+                autoResumedAt = autoResumed ? Date() : nil
+                persistentStateDidChange?()
+            }
+            if autoResumed {
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.autoResumeSettleTime) { [weak self] in
+                    guard let self, self.activeLaunchID == launchID, self.isRunning, self.autoResumedAt != nil
+                    else { return }
+                    self.autoResumedAt = nil
+                    self.persistentStateDidChange?()
+                }
+            }
+        }
         cancelPersistentReconnect()
         if let hostedAttachment {
             hostedAttachmentStatus = .active
@@ -6152,6 +6313,8 @@ final class TerminalSession: ObservableObject, Identifiable {
         // A restored or adopted session's program set its title and
         // directory before this tab followed it.
         applyHostReportedTitleAndDirectory(of: latest, resynchronizing: true)
+        // A resumed or restored agent has its conversation already.
+        if latest.isRunning { scheduleAgentConversationCapture() }
         // A name the user or the agent gave the tab (before its Create
         // answered, or while Cherry was closed) reaches the host.
         hostSessionName = latest.name
@@ -6558,13 +6721,22 @@ final class TerminalSession: ObservableObject, Identifiable {
         // The host's own report of how it ended (its holder died), else
         // what the list says of the session.
         let end = end ?? persistentSession.flatMap { persistentHosting?.sessionInfo($0.sessionID)?.end }
-        if let end, end.isHolderLost, hostSessionEnd != end {
+        let holderLost = end.map { $0.isHolderLost && hostSessionEnd != $0 } ?? false
+        if let end, holderLost {
             hostSessionEnd = end
             SessionLog.notice("tab \(id.uuidString): \(end.message)")
         }
+        // Gone with its Mac: the tab says so, as one restored after it.
+        let systemEnd = end == nil ? lostWithItsMac() : nil
+        if let systemEnd {
+            systemSessionEnd = systemEnd
+            systemEndExitStatus = nil
+            SessionLog.notice("tab \(id.uuidString): \(systemEnd.message(machine: remoteMachineName))")
+        }
         // A restored tab whose adapter never ran: no surface showed the
-        // program, so its final screen comes from the host.
-        let showsHostFinalScreen = persistentAdapterDeferred
+        // program, so its final screen comes from the host (which has none
+        // of a session it lost).
+        let showsHostFinalScreen = persistentAdapterDeferred && systemEnd == nil
         persistentAdapterDeferred = false
         cancelPersistentReconnect()
         persistentPhase = .idle
@@ -6580,6 +6752,34 @@ final class TerminalSession: ObservableObject, Identifiable {
         if showsHostFinalScreen, let persistentHosting, let binding = persistentSession {
             showFinalScreen(of: binding) { try await persistentHosting.screen(of: binding) }
         }
+        if systemEnd != nil {
+            // Like a tab restored after its Mac restarted, it names no
+            // session (its host has none).
+            persistentSession = nil
+            persistentLaunchRequestID = nil
+            persistentStateDidChange?()
+        }
+        if holderLost || systemEnd != nil {
+            // Its program was killed with its holder, or with its Mac:
+            // Restart resumes its conversation, as after a restart of This
+            // Mac.
+            prepareConversationResume()
+        }
+    }
+
+    /// `.hostRestart` when this device tab's session is gone and its host
+    /// reported it lost (`PersistentHostSessions.reportedLost`): the daemon
+    /// there started again and found its holder killed, as a restart or log
+    /// out of that Mac kills it ("Ended when Studio restarted"). Nil for
+    /// This Mac's tabs, whose sessions a restart ends with Cherry
+    /// (`SystemEndedSessions` at the next launch), and for a session its
+    /// host still lists.
+    private func lostWithItsMac() -> SystemSessionEnd? {
+        guard let persistentHosting, !persistentHosting.profile.isThisMac, let persistentSession,
+              persistentHosting.sessionInfo(persistentSession.sessionID) == nil,
+              persistentHosting.reportedLost(persistentSession)
+        else { return nil }
+        return .hostRestart
     }
 
     /// The host reported the program exited (`PersistentLocalSessions`).
@@ -6710,6 +6910,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         // Program status never passes through the adapter: the host keeps
         // the records (its stream keeps OSC 7501 from every surface).
         applyProgramStatus(info.programStatus)
+        applyProgramResume(info.programResume)
         let passesThrough = !resynchronizing && adapterPassesSignalsThrough
         // A device's tab takes its directory from the host even while the
         // adapter passes signals through: the surface ignores an OSC 7 of
@@ -7058,9 +7259,10 @@ final class TerminalSession: ObservableObject, Identifiable {
                 }
             }
         } else if appendsExitNotice {
+            let notice = hostSessionEnd?.message ?? systemSessionEnd?.message(machine: remoteMachineName)
             processor.appendPlainLines([
                 "",
-                hostSessionEnd.map { "[\($0.message)]" } ?? "[shell exited with status \(status)]"
+                notice.map { "[\($0)]" } ?? "[shell exited with status \(status)]"
             ])
         }
         bumpRevision()
@@ -7159,8 +7361,174 @@ final class TerminalSession: ObservableObject, Identifiable {
             exitCode = exitStatus
         } else if kind == .command, restartOnExit {
             scheduleAutoRestartAfterExit()
+        } else {
+            prepareConversationResume()
         }
         bumpRevision()
+    }
+
+    // MARK: Agent conversations
+
+    /// The CLI of this tab's agent, when Cherry follows its conversation:
+    /// an agent tab (never an attached session) whose command is a plain
+    /// `claude` or `codex` (`AgentLaunch.detection`), in a workspace that
+    /// asks (`agentConversations`).
+    private var conversationCLI: AgentLaunch.CLI? {
+        guard kind == .agent, agentConversations != nil, let launchCommand, hostedAttachment == nil,
+              let cli = AgentLaunch.detect(commandLine: launchCommand)?.cli, cli != .pi
+        else { return nil }
+        return cli
+    }
+
+    /// Asks, off the main thread, which conversation this tab's agent has
+    /// now (`AgentConversationLocator`), a moment after its session started
+    /// or was found again, a line was submitted, or its program reported a
+    /// turn starting or ending (`delay` later, `interval` apart): what a tab
+    /// the system ended resumes. An ask waiting is not repeated; one under
+    /// way asks again after.
+    private func scheduleAgentConversationCapture() {
+        guard isRunning, let cli = conversationCLI, let locator = agentConversations,
+              let session = persistentSession?.sessionID
+        else { return }
+        guard agentConversationCapture == nil else {
+            agentConversationCaptureAgain = true
+            return
+        }
+        var delay = locator.delay
+        if let last = lastConversationCaptureAt {
+            delay = max(delay, locator.interval - Date().timeIntervalSince(last))
+        }
+        let launchID = activeLaunchID
+        let environment = launchEnvironment
+        agentConversationCapture = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            let found = await locator.conversation(ofSession: session, cli: cli, environment: environment)
+            guard let self else { return }
+            self.agentConversationCapture = nil
+            self.lastConversationCaptureAt = Date()
+            guard self.activeLaunchID == launchID, self.isRunning, self.persistentSession?.sessionID == session else { return }
+            self.noteAgentConversation(found)
+            if self.agentConversationCaptureAgain {
+                self.agentConversationCaptureAgain = false
+                self.scheduleAgentConversationCapture()
+            }
+        }
+    }
+
+    private func noteAgentConversation(_ conversation: AgentConversation?) {
+        guard let conversation, conversation != agentConversation else { return }
+        agentConversation = conversation
+        SessionLog.debug("[agent] tab \(id.uuidString): its \(conversation.cli.executableName) conversation is \(conversation.id)")
+        persistentStateDidChange?()
+    }
+
+    /// The system ended this agent's program (`showSystemSessionEnd`, a
+    /// lost holder, its device restarted): the next start resumes the
+    /// conversation its CLI had last (`conversationToResume`), when its
+    /// command can.
+    private func prepareConversationResume() {
+        prepareProgramResume()
+        defer { scheduleAutomaticResume() }
+        guard kind == .agent, !isRunning, conversationCLI != nil, let launchCommand, let conversation = agentConversation,
+              AgentConversationResume.commandLine(resuming: conversation, from: launchCommand) != nil
+        else { return }
+        conversationToResume = conversation
+        bumpRevision()
+    }
+
+    // MARK: Program resume (OSC 7577)
+
+    /// On the next main-loop turn (a restored tab is added to its workspace
+    /// by then, which gives it its rules), resume what the tab would by
+    /// itself when the rules trust it.
+    private func scheduleAutomaticResume() {
+        guard programToResume != nil || conversationToResume != nil, !autoResumePending else { return }
+        autoResumePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.autoResumePending = false
+            self.resumeAutomaticallyIfTrusted()
+        }
+    }
+
+    /// Runs the ended tab's `programToResume` when a resume rule trusts it
+    /// (`ProgramResumeRules.trust`), or its agent's `conversationToResume`
+    /// while its CLI's built-in rule is on, as Resume would; once
+    /// (`autoResumedAt`). Otherwise the tab keeps saying Resume, and why is
+    /// `autoResumeDeclined`.
+    private func resumeAutomaticallyIfTrusted() {
+        guard !isRunning, activeLaunchID == nil, let rules = programResumeRules?() else { return }
+        let trust: ProgramResumeTrust
+        let name: String
+        if let programToResume {
+            trust = rules.trust(programToResume)
+            name = programToResume.programName
+        } else if let conversation = conversationToResume {
+            name = conversation.cli.executableName
+            trust = rules.trustsAgent(conversation.cli)
+                ? .trusted(rule: name) : .untrusted(rules.rules.isEmpty ? .off : .noRule)
+        } else {
+            return
+        }
+        switch trust {
+        case .untrusted(let reason):
+            autoResumeDeclined = reason
+            SessionLog.notice("[resume] tab \(id.uuidString): not resuming \(name) by itself (\(reason.rawValue))")
+        case .trusted(let rule) where autoResumedAt != nil:
+            autoResumeDeclined = .alreadyTried
+            SessionLog.notice("[resume] tab \(id.uuidString): not resuming \(name) by itself again (rule \(rule))")
+        case .trusted(let rule):
+            SessionLog.notice("[resume] tab \(id.uuidString): resuming \(name) by itself (rule \(rule))")
+            autoResumeLaunching = true
+            defer { autoResumeLaunching = false }
+            _ = restart()
+        }
+    }
+
+    /// Takes the resume record This Mac's host reports for the tab's
+    /// program while it runs (`ProgramResume`), and saves it with the tab.
+    private func applyProgramResume(_ resume: ProgramResume?) {
+        guard isRunning, isPersistentLocalSession, persistentHosting?.profile.isThisMac ?? false,
+              resume != programResume
+        else { return }
+        programResume = resume
+        if let resume {
+            SessionLog.debug("[resume] tab \(id.uuidString): its program resumes with \(resume.argv.count) argument(s)")
+        }
+        persistentStateDidChange?()
+    }
+
+    /// The system ended the tab's program (as for `conversationToResume`):
+    /// the next start runs the command it reported, when it may still run
+    /// (its directory is there) and this Mac's `cherry` can start it. Never
+    /// a command's tab, which runs its project's command again.
+    private func prepareProgramResume() {
+        guard !isRunning, kind != .command, let resume = programResume, resume.isRunnable,
+              ProgramResumeFiles.cliPath != nil
+        else { return }
+        programToResume = resume
+        bumpRevision()
+    }
+
+    /// This launch runs `resume`'s command in its directory: a zsh terminal
+    /// tab's shell as its foreground job at its first prompt (its job when
+    /// the program exits), any other tab as its program. The command goes
+    /// through a file `cherry host resume` reads, never shell text.
+    private func startResumedProgram(_ resume: ProgramResume) {
+        guard let cli = ProgramResumeFiles.cliPath, let file = ProgramResumeFiles.write(resume) else {
+            SessionLog.notice("[resume] tab \(id.uuidString): cannot write its resume command; it starts as before")
+            return
+        }
+        if let directory = resume.existingDirectory {
+            workingDirectory = directory
+        }
+        SessionLog.notice("[resume] tab \(id.uuidString) resumes \(resume.programName)")
+        if kind == .terminal, ShellProcessController.defaultShellName == "zsh" {
+            launchResumeFile = file.path
+        } else {
+            launchStartupCommand = "\(ShellQuoting.singleQuoted(cli)) host resume \(ShellQuoting.singleQuoted(file.path))"
+            lastAgentLaunchOutcome = nil
+        }
     }
 
     /// How this tab's program ended, as its saved record keeps it
@@ -7349,7 +7717,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         ghosttyBridgeStorage?.noteHostInputForOutputLatency()
         noteInputOutputBaseline()
         guard kind == .agent else { return }
-        applyAgentDraftInputEffect(Self.agentDraftInputEffect(input))
+        applyAgentDraftInputEffect(Self.agentDraftInputEffect(input), cherryLine: cherryLineAwaitsAgents)
     }
 
     /// Where the output was when input last came: every keystroke comes
@@ -7506,7 +7874,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         marksUnread: Bool = true
     ) {
         guard !ProjectWindowRegistry.shared.isSessionVisible(self) else { return }
-        guard !(kind == .agent && parentAgentID != nil) else { return }
+        guard !isWorker || workerNotifications().allowsTerminalNotifications else { return }
         if marksUnread {
             lastNotification = notification
             hasUnreadNotification = true
@@ -8079,6 +8447,11 @@ final class TerminalSession: ObservableObject, Identifiable {
                 break
             }
         }
+        if firstReport || previousRoot?.state != root?.state {
+            // A turn began or ended: the session it belongs to is worth
+            // knowing should the system end the program.
+            scheduleAgentConversationCapture()
+        }
         if stateChanged {
             bumpRevision()
         }
@@ -8109,6 +8482,7 @@ final class TerminalSession: ObservableObject, Identifiable {
         agentTurnState = .notStarted
         hasUnseenAgentResult = false
         lastProgramStatusNotificationAt = nil
+        cherryTurnAwaitsAgents = nil
         if agentActivityState != .unknown {
             agentActivityState = .unknown
             bumpRevision()
@@ -8120,7 +8494,30 @@ final class TerminalSession: ObservableObject, Identifiable {
     private static let programStatusNotificationInterval: TimeInterval = 2
     private var lastProgramStatusNotificationAt: Date?
 
+    /// An agent tab nested under the agent that runs it (its orchestrator,
+    /// which hears when it finishes or needs something): it notifies only as
+    /// Settings › Notifications › Workers says. Its orchestrator's close
+    /// makes it top-level again (`promoteChildAgents`), and it notifies as
+    /// any tab then.
+    var isWorker: Bool { kind == .agent && parentAgentID != nil }
+
     private func notifyProgramStatus(_ status: ProgramStatus) {
+        // The end of a turn a line of Cherry's started (a wake line: an
+        // orchestrator told one of its workers finished) is no news while
+        // the agent still waits on agents at work for it: each wakes it
+        // again when it finishes, and the turn after the last one tells
+        // the user. Blocked or failed, it is news. (The turn goes on after
+        // a blocked report.)
+        if status.state != .blocked, let awaitsAgents = cherryTurnAwaitsAgents {
+            cherryTurnAwaitsAgents = nil
+            if status.state == .done, awaitsAgents() {
+                SessionLog.debug("[notify] \(id.uuidString.prefix(8)): no notification for the end of a turn Cherry started, while agents it waits on work")
+                return
+            }
+        }
+        // Before the rate limit: a report a worker keeps to itself leaves
+        // room for one it may post.
+        if isWorker, !workerNotifications().allows(status) { return }
         let now = Date()
         if let lastProgramStatusNotificationAt,
            now.timeIntervalSince(lastProgramStatusNotificationAt) < Self.programStatusNotificationInterval {
@@ -8304,7 +8701,12 @@ final class TerminalSession: ObservableObject, Identifiable {
             : .none
     }
 
-    private func applyAgentDraftInputEffect(_ effect: AgentDraftInputEffect) {
+    /// `cherryLine`: the input is a line Cherry types (`beginCherryLine`);
+    /// a key the user typed into the surface is never one.
+    private func applyAgentDraftInputEffect(
+        _ effect: AgentDraftInputEffect,
+        cherryLine: (@MainActor () -> Bool)? = nil
+    ) {
         guard kind == .agent, effect != .none else { return }
         lastHumanKeystrokeAt = Date()
 
@@ -8330,6 +8732,10 @@ final class TerminalSession: ObservableObject, Identifiable {
             agentWasWorkingAtLastSubmit = agentActivityState == .working
             agentSubmittedTurnCount &+= 1
             lastAgentSubmitAt = Date()
+            cherryTurnAwaitsAgents = cherryLine
+            // A first message, `/clear`, `/new` or `/resume` changes which
+            // conversation the CLI has.
+            scheduleAgentConversationCapture()
         }
     }
 

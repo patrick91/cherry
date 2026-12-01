@@ -188,6 +188,17 @@ struct WorkspaceSessionRecord: Codable, Equatable, Sendable {
     /// The tab had a bell or notification not seen yet (its unread dot):
     /// the tab comes back unread. Saved only when true.
     var hasUnreadNotification: Bool?
+    /// The conversation an agent tab's CLI has (`AgentConversation`): a
+    /// tab the system ended comes back with Resume. Older builds ignore it.
+    var agentConversation: AgentConversationRecord?
+    /// How the tab's program said to bring it back (OSC 7577,
+    /// `ProgramResume`): a tab the system ended comes back with Resume.
+    /// Older builds ignore it.
+    var programResume: ProgramResume?
+    /// When Cherry last resumed the tab by itself, while that launch has
+    /// not run `TerminalSession.autoResumeSettleTime` yet: it does not do it
+    /// again. Older builds ignore it.
+    var autoResumedAt: Date?
 
     /// A tab whose program can still be running after Cherry quit.
     var isRestorable: Bool {
@@ -287,7 +298,10 @@ extension WorkspaceSessionRecord {
                 : nil,
             systemEnd: session.systemSessionEnd,
             exitStatus: session.savedExitStatus,
-            hasUnreadNotification: session.hasUnreadNotification ? true : nil
+            hasUnreadNotification: session.hasUnreadNotification ? true : nil,
+            agentConversation: session.agentConversation?.record,
+            programResume: session.programResume,
+            autoResumedAt: session.autoResumedAt
         )
     }
 }

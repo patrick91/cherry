@@ -51,9 +51,13 @@ struct BackgroundSession: Equatable, Identifiable, Sendable {
     var machine: String? = nil
     /// What its program says about itself: its root program status
     /// record's state and kind (OSC 7501, from the host's list), nil while
-    /// it reports nothing. Not its message, which changes as it works.
+    /// it reports nothing.
     var programState: ProgramStatus.State?
     var programKind: ProgramStatus.Kind?
+    /// Its program's message (OSC 7501 `msg`) while it waits for the user,
+    /// finished or failed: what it asks or what it did. Empty while it
+    /// works, when the message changes with every step.
+    var programMessage = ""
 
     /// Its program says it is at work: its program status reports
     /// `working`. Unlike `isAtWork`, never for an agent that merely runs.
@@ -72,18 +76,6 @@ struct BackgroundSession: Equatable, Identifiable, Sendable {
 
 /// How a background session is named and described; pure, for tests.
 enum BackgroundSessionPresentation {
-    /// The status dot: a program waiting for the user, one that finished
-    /// or failed (its program said so), one at work, an idle one, or none
-    /// once ended.
-    enum Tone: Equatable {
-        case attention
-        case finished
-        case failed
-        case active
-        case idle
-        case ended
-    }
-
     /// `machine`: the device it runs on (its name); nil for This Mac.
     static func session(_ info: HostedSessionInfo, hostID: String, machine: String? = nil) -> BackgroundSession {
         let kind = info.tags[PersistentSessionTag.kind].flatMap(TerminalSession.SessionKind.init(rawValue:)) ?? .terminal
@@ -105,7 +97,8 @@ enum BackgroundSessionPresentation {
             createdAt: info.createdDate,
             machine: machine,
             programState: info.programStatus.root?.state,
-            programKind: info.programStatus.root?.kind
+            programKind: info.programStatus.root?.kind,
+            programMessage: MenuBarRowStatus.shownMessage(of: info.programStatus.root)
         )
     }
 
@@ -128,50 +121,31 @@ enum BackgroundSessionPresentation {
         session.displayTitle.nilIfEmpty ?? session.title
     }
 
-    /// The project shown beside a row's title, unless the title already
-    /// says it ("cross-auth  cross-auth").
-    static func detail(of session: BackgroundSession) -> String? {
-        let project = session.projectName
-        let title = rowTitle(of: session)
-        return project.caseInsensitiveCompare(title) == .orderedSame ? nil : project.nilIfEmpty
-    }
-
     static func projectName(projectRoot: String?) -> String {
         projectRoot.map(MenuBarAgentPresentation.projectName(projectRoot:)) ?? "No project"
     }
 
-    /// "exit N" once ended, what its program reports (OSC 7501), "attached"
-    /// while a client shows it, what a busy terminal runs, "running" for a
-    /// command or agent, else "idle".
-    static func statusText(of session: BackgroundSession) -> String {
-        if session.hostCrashed { return "host crashed" }
-        if let status = session.exitStatus { return "exit \(status)" }
-        switch session.programState {
-        case .blocked?: return session.programKind == .permission ? "needs permission" : "needs you"
-        case .working?: return "working"
-        case .done?: return "done"
-        case .error?: return "failed"
-        case .idle?, .unknown?, nil: break
-        }
-        if session.clients > 0 { return "attached" }
-        switch session.kind {
-        case .terminal:
-            return session.isBusy ? session.foregroundName ?? "running" : "idle"
-        case .command, .agent:
-            return "running"
-        }
-    }
-
-    static func tone(of session: BackgroundSession) -> Tone {
+    /// The menu bar panel's status for the row: its host or exit when
+    /// those say more, else what its program reports (OSC 7501), else
+    /// what the session itself shows.
+    static func menuBarStatus(of session: BackgroundSession) -> MenuBarRowStatus {
+        if session.hostCrashed { return MenuBarRowStatus(label: "Host crashed", tone: .failed) }
+        let reported = MenuBarRowStatus(state: session.programState, kind: session.programKind)
         // A finished or failed program's record outlives it.
-        switch session.programState {
-        case .error?: return .failed
-        case .done?: return .finished
-        default: break
+        if let reported, reported.tone == .done || reported.tone == .failed { return reported }
+        if let status = session.exitStatus {
+            return MenuBarRowStatus(label: status == 0 ? "Exited" : "Exit \(status)", tone: .quiet)
         }
-        guard session.isRunning else { return .ended }
-        if session.programState == .blocked { return .attention }
-        return session.isAtWork ? .active : .idle
+        // Waiting for the user, or working.
+        if let reported, reported.tone != .quiet { return reported }
+        if session.clients > 0 { return MenuBarRowStatus(label: "Attached", tone: .quiet) }
+        if session.kind == .terminal, session.isBusy {
+            return MenuBarRowStatus(label: session.foregroundName ?? "Running", tone: .busy)
+        }
+        if let reported { return reported }
+        return session.isAtWork
+            ? MenuBarRowStatus(label: "Running", tone: .busy)
+            : MenuBarRowStatus(label: "Idle", tone: .quiet)
     }
 
     /// How long a row's inline "End Session" ignores clicks after it
@@ -676,7 +650,8 @@ final class BackgroundSessionsModel: ObservableObject {
         noteProgramStatus(info, item: item, hostID: hostID)
         let root = info.programStatus.root
         if let row = sessions.first(where: { $0.id == info.id }),
-           row.programState != root?.state || row.programKind != root?.kind {
+           row.programState != root?.state || row.programKind != root?.kind
+            || row.programMessage != MenuBarRowStatus.shownMessage(of: root) {
             scheduleRefresh()
         }
     }

@@ -60,6 +60,73 @@ struct MenuBarAgentItem: Equatable, Identifiable {
     let title: String
     let agentKey: String
     let activity: AgentActivityState
+    /// What the panel says: the program's root record (OSC 7501), nil
+    /// while it reports nothing.
+    var status: MenuBarRowStatus? = nil
+    /// Its program's message while it waits, finished or failed
+    /// (`MenuBarRowStatus.shownMessage`).
+    var message = ""
+    /// It finished a turn the user has not seen (`hasUnseenAgentResult`).
+    var isUnread = false
+}
+
+/// A row's status in the menu bar panel, in the program status protocol's
+/// words (OSC 7501): what it waits for, that it works, finished or failed,
+/// each with one symbol and colour, so a glance down the column tells which
+/// rows need the user.
+struct MenuBarRowStatus: Equatable {
+    enum Tone: Equatable {
+        /// Can't go on until the user does something (`blocked`).
+        case attention
+        /// Reports `working`.
+        case working
+        /// Finished; its result waits (`done`).
+        case done
+        /// Failed and stopped (`error`), or its host crashed.
+        case failed
+        /// Runs, reporting nothing about it (a busy shell, a command).
+        case busy
+        /// At rest, attached elsewhere, or ended.
+        case quiet
+    }
+
+    let label: String
+    let tone: Tone
+
+    /// The status a program's root record reports; nil for none, or a
+    /// state a newer host knows.
+    init?(state: ProgramStatus.State?, kind: ProgramStatus.Kind?) {
+        switch state {
+        case .blocked?:
+            switch kind {
+            case .permission?: self.init(label: "Needs approval", tone: .attention)
+            case .question?: self.init(label: "Asks a question", tone: .attention)
+            case .auth?: self.init(label: "Needs sign-in", tone: .attention)
+            case .unknown?, nil: self.init(label: "Needs you", tone: .attention)
+            }
+        case .working?: self.init(label: "Working", tone: .working)
+        case .done?: self.init(label: "Done", tone: .done)
+        case .error?: self.init(label: "Failed", tone: .failed)
+        case .idle?: self.init(label: "Idle", tone: .quiet)
+        case .unknown?, nil: return nil
+        }
+    }
+
+    init(label: String, tone: Tone) {
+        self.label = label
+        self.tone = tone
+    }
+
+    /// The record's message the panel shows under a row: what a blocked
+    /// program asks, what a finished or failed one did. Never a working
+    /// one's, which changes with every step.
+    static func shownMessage(of record: ProgramStatus?) -> String {
+        guard let record else { return "" }
+        switch record.state {
+        case .blocked, .done, .error: return record.message
+        case .idle, .working, .unknown: return ""
+        }
+    }
 }
 
 struct MenuBarProjectGroup: Equatable, Identifiable {
@@ -92,36 +159,22 @@ struct MenuBarAgentPresentation {
 
 // MARK: - Model
 
-/// Drives the working-state shimmer of the menu-bar glyph: small highlight
-/// sweeps across the stack layers.
+/// The working-state shimmer of the menu-bar glyph: a highlight sweeps down
+/// the stack's three plates, each riding its own staggered rest → peak → rest
+/// pulse.
 ///
-/// Two hard-won constraints shaped this (when the item was a SwiftUI
-/// `MenuBarExtra`; it is an AppKit status item now, `MenuBarStatusItem`, which
-/// sets each frame's image itself):
-/// - It must NOT be a `TimelineView` in a `MenuBarExtra` label: that livelocks
-///   SwiftUI's status-item update loop at launch (requestUpdate → setImage →
-///   requestUpdate never drains) and the app never finishes launching.
-/// - It must NOT publish through `MenuBarAgentsModel`: the dropdown panel observes
-///   that model, so every publish would re-evaluate it (and, while `CherryApp`
-///   held the model, the entire App body) — at pulse rate that cost ~11% CPU. A
-///   separate object keeps each tick to the item's image.
-///
-/// One timer tick per frame: quantizing the shimmer keeps the tick rate bounded
-/// and gives every frame a stable cache key, so the label can reuse a small set of
-/// NSImages instead of baking a fresh symbol image per timer tick.
-@MainActor
-final class MenuBarShimmerModel: ObservableObject {
-    static let shared = MenuBarShimmerModel()
-
-    @Published private(set) var frame = 0
-
-    private var timer: Timer?
-    private var step = 0
-    private var hasWorkingAgents = false
-    // A ~1.4s sweep at ~13 ticks/s: every status-item update costs real main-thread
-    // time (label snapshot → setImage → length adjust), so the shimmer is quantized to
-    // a fixed frame table — a bounded tick rate that still reads as motion, and a
-    // stable per-frame cache key so the label reuses a small set of NSImages.
+/// It is a Core Animation animation the render server plays (one repeating
+/// opacity animation per plate, `MenuBarStatusLabel.workingLayer`), not
+/// frames Cherry draws. A frame used to be an image set on the status item
+/// about 13 times a second; each one made AppKit re-measure the item,
+/// snapshot it for every menu bar's copy and wait on the menu bar's process,
+/// ~5% of the main thread while any agent worked, in front of keystrokes.
+/// Earlier still, as a SwiftUI `MenuBarExtra`, a `TimelineView` label
+/// livelocked the launch, and per-frame publishes through
+/// `MenuBarAgentsModel` re-rendered its panel.
+enum MenuBarShimmer {
+    // The static frames `MenuBarStatusLabel.icon(for:dark:shimmerFrame:)`
+    // draws (Settings' tile; tests).
     static let frameCount = 18
 
     // Baked from the in-app design panel (Speed 1.9×, Pulse 40%, Peak 93%, Base 59%,
@@ -131,43 +184,6 @@ final class MenuBarShimmerModel: ObservableObject {
     static let peakAlpha: Double = 0.93       // brightest alpha at the pulse peak
     static let baseAlpha: Double = 0.59       // resting alpha
     static let layerStagger: Double = 0.05    // delay between adjacent layers (drives top→bottom sweep)
-
-    func setWorkingAgentsActive(_ active: Bool) {
-        guard hasWorkingAgents != active else { return }
-        hasWorkingAgents = active
-        if active {
-            step = 0
-            frame = 0
-            if timer == nil {
-                startTimer()
-            }
-        } else {
-            stopTimer()
-        }
-    }
-
-    private func startTimer() {
-        let interval = max(0.05, Self.duration / Double(Self.frameCount))
-        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
-            guard let self else {
-                timer.invalidate()
-                return
-            }
-            MainActor.assumeIsolated {
-                self.step = (self.step + 1) % Self.frameCount
-                self.frame = self.step
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-    }
-
-    private func stopTimer() {
-        timer?.invalidate()
-        timer = nil
-        step = 0
-        frame = 0
-    }
 }
 
 @MainActor
@@ -210,6 +226,10 @@ final class MenuBarAgentsModel: ObservableObject {
             let agentName: String?
             let subtitle: String
             let activity: AgentActivityState
+            let state: ProgramStatus.State?
+            let kind: ProgramStatus.Kind?
+            let message: String
+            let isUnread: Bool
         }
 
         struct Project: Equatable {
@@ -226,13 +246,18 @@ final class MenuBarAgentsModel: ObservableObject {
         // One group per project: its windows' agents, window after window.
         for (root, workspace) in registry.workspacesByProjectRoot() {
             let agents = workspace.runningAgentSessions.map { session in
-                Inputs.Agent(
+                let record = session.programStatus.root
+                return Inputs.Agent(
                     id: session.id,
                     title: session.title,
                     titleSource: session.titleSource,
                     agentName: session.agentName,
                     subtitle: session.subtitle,
-                    activity: session.agentActivityState
+                    activity: session.agentActivityState,
+                    state: record?.state,
+                    kind: record?.kind,
+                    message: MenuBarRowStatus.shownMessage(of: record),
+                    isUnread: session.hasUnseenAgentResult
                 )
             }
             guard !agents.isEmpty else { continue }
@@ -262,7 +287,10 @@ final class MenuBarAgentsModel: ObservableObject {
                     ),
                     // As `TerminalSession.agentToolKey`, from what was read.
                     agentKey: AgentScreenActivity.agentKey(name: agent.agentName ?? agent.title, commandLine: agent.subtitle),
-                    activity: agent.activity
+                    activity: agent.activity,
+                    status: MenuBarRowStatus(state: agent.state, kind: agent.kind),
+                    message: agent.message,
+                    isUnread: agent.isUnread
                 )
             }
             return MenuBarProjectGroup(
@@ -279,37 +307,11 @@ final class MenuBarAgentsModel: ObservableObject {
         let aggregate = MenuBarAggregateState(items: groups.flatMap(\.items), background: background)
         if groups != self.groups { self.groups = groups }
         if aggregate != self.aggregate { self.aggregate = aggregate }
-        MenuBarShimmerModel.shared.setWorkingAgentsActive(aggregate == .working)
     }
 
     /// Shows the agent's tab in the window that has it.
     func reveal(_ item: MenuBarAgentItem) {
         registry.revealSession(id: item.id)
-    }
-}
-
-// MARK: - Per-state presentation
-
-extension AgentActivityState {
-    var menuBarColor: Color {
-        switch self {
-        case .idle: Color(nsColor: .systemGreen)
-        case .working: Color(nsColor: .systemBlue)
-        case .permission, .needsInput: Color(nsColor: .systemOrange)
-        case .error: Color(nsColor: .systemRed)
-        case .unknown: Color(nsColor: .tertiaryLabelColor)
-        }
-    }
-
-    var menuBarLabel: String {
-        switch self {
-        case .idle: "idle"
-        case .working: "working"
-        case .permission: "needs input"
-        case .needsInput: "asks a question"
-        case .error: "error"
-        case .unknown: "starting…"
-        }
     }
 }
 
@@ -329,7 +331,7 @@ enum MenuBarStatusLabel {
         dark: Bool,
         shimmerFrame: Int
     ) -> NSImage {
-        let normalizedFrame = state == .working ? shimmerFrame % MenuBarShimmerModel.frameCount : 0
+        let normalizedFrame = state == .working ? shimmerFrame % MenuBarShimmer.frameCount : 0
         let key = "\(state)|\(dark)|\(normalizedFrame)"
         if let cached = iconCache[key] { return cached }
         let image: NSImage
@@ -374,11 +376,11 @@ enum MenuBarStatusLabel {
     @MainActor
     private static func workingIcon(dark: Bool, frame: Int) -> NSImage {
         let glyph: NSColor = dark ? .white : NSColor(white: 0.12, alpha: 1)
-        let phase = CGFloat(frame) / CGFloat(MenuBarShimmerModel.frameCount)
-        let base = CGFloat(MenuBarShimmerModel.baseAlpha)
-        let peak = CGFloat(MenuBarShimmerModel.peakAlpha)
-        let width = CGFloat(MenuBarShimmerModel.pulseWidth)
-        let stagger = CGFloat(MenuBarShimmerModel.layerStagger)
+        let phase = CGFloat(frame) / CGFloat(MenuBarShimmer.frameCount)
+        let base = CGFloat(MenuBarShimmer.baseAlpha)
+        let peak = CGFloat(MenuBarShimmer.peakAlpha)
+        let width = CGFloat(MenuBarShimmer.pulseWidth)
+        let stagger = CGFloat(MenuBarShimmer.layerStagger)
 
         // Plate 0 is the top of the gem, so pulsing in plate order sweeps the highlight
         // top → bottom.
@@ -389,6 +391,104 @@ enum MenuBarStatusLabel {
             return glyph.withAlphaComponent(min(1, max(0, alpha)))
         }
         return glyphImage(layerColors: colors)
+    }
+
+    /// The size of every glyph image (the artwork plus padding).
+    static var glyphSize: NSSize {
+        NSSize(
+            width: brandmarkBounds.width * glyphScale + glyphPadding * 2,
+            height: brandmarkBounds.height * glyphScale + glyphPadding * 2
+        )
+    }
+
+    /// An empty image of the glyph's size: the status item keeps its length
+    /// while `workingLayer` draws the glyph over it.
+    static let placeholderIcon: NSImage = {
+        let image = NSImage(size: glyphSize, flipped: false) { _ in true }
+        image.isTemplate = false
+        return image
+    }()
+
+    /// The working glyph as layers: one shape per plate, each with its pulse
+    /// as a repeating opacity animation, which the render server plays with
+    /// nothing to do here per frame. The plates' resting opacity is the
+    /// base, which is what a snapshot of the item (another display's menu
+    /// bar) shows. `flipped`: the coordinates of the layer it goes in
+    /// (a flipped view's), y down; `scale`: its screen's. Its frame is the
+    /// glyph's size at the origin; its host centres it.
+    static func workingLayer(dark: Bool, flipped: Bool, scale: CGFloat = 2) -> CALayer {
+        let container = CALayer()
+        container.bounds = CGRect(origin: .zero, size: glyphSize)
+        container.anchorPoint = .zero
+        container.contentsScale = scale
+        let box = brandmarkBounds
+        // Source (y-down) → the host's coordinates: as `glyphImage` (y up),
+        // or with no flip when the host's are y down too.
+        let transform = flipped
+            ? AffineTransform(
+                m11: glyphScale, m12: 0, m21: 0, m22: glyphScale,
+                tX: glyphPadding - box.minX * glyphScale,
+                tY: glyphPadding - box.minY * glyphScale
+            )
+            : AffineTransform(
+                m11: glyphScale, m12: 0, m21: 0, m22: -glyphScale,
+                tX: glyphPadding - box.minX * glyphScale,
+                tY: glyphSize.height - glyphPadding + box.minY * glyphScale
+            )
+        let paths = brandmarkLayers()
+        // Painted bottom → top, like the source art.
+        for index in paths.indices.reversed() {
+            let path = paths[index]
+            path.transform(using: transform)
+            let plate = CAShapeLayer()
+            plate.frame = container.bounds
+            plate.contentsScale = scale
+            plate.path = path.cgPath
+            plate.opacity = Float(MenuBarShimmer.baseAlpha)
+            plate.add(pulseAnimation(plate: index), forKey: "pulse")
+            container.addSublayer(plate)
+        }
+        colorWorkingLayer(container, dark: dark)
+        return container
+    }
+
+    /// Sets the plates' colour for the appearance (`workingLayer`).
+    static func colorWorkingLayer(_ layer: CALayer, dark: Bool) {
+        let glyph: NSColor = dark ? .white : NSColor(white: 0.12, alpha: 1)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for case let plate as CAShapeLayer in layer.sublayers ?? [] {
+            plate.fillColor = glyph.cgColor
+        }
+        CATransaction.commit()
+    }
+
+    /// One plate's pulse over a cycle: the curve `workingIcon` samples per
+    /// frame, here sampled finely enough for the render server to play.
+    static func pulseOpacities(plate: Int, samples: Int = 60) -> [Float] {
+        let base = CGFloat(MenuBarShimmer.baseAlpha)
+        let peak = CGFloat(MenuBarShimmer.peakAlpha)
+        let width = CGFloat(MenuBarShimmer.pulseWidth)
+        let stagger = CGFloat(MenuBarShimmer.layerStagger)
+        return (0...samples).map { step in
+            let phase = wrappedPhase(CGFloat(step) / CGFloat(samples) - CGFloat(plate) * stagger)
+            return Float(min(1, max(0, base + (peak - base) * layerPulse(phase, width: width))))
+        }
+    }
+
+    private static func pulseAnimation(plate: Int) -> CAAnimation {
+        let values = pulseOpacities(plate: plate)
+        let animation = CAKeyframeAnimation(keyPath: "opacity")
+        animation.values = values
+        animation.keyTimes = values.indices.map { NSNumber(value: Double($0) / Double(values.count - 1)) }
+        animation.calculationMode = .linear
+        animation.duration = MenuBarShimmer.duration
+        animation.repeatCount = .infinity
+        animation.isRemovedOnCompletion = false
+        // A slow pulse: 30 frames a second is plenty, where a 120 Hz display
+        // would otherwise have the render server draw it 120 times.
+        animation.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30)
+        return animation
     }
 
     // The prototype's `layer-wave` curve as a scalar: 0 at rest, ramps to 1 at 40% of
@@ -522,20 +622,40 @@ enum MenuBarStatusLabel {
 
 // MARK: - Dropdown panel
 
+/// The menu bar's panel: agents in open tabs, then background sessions,
+/// each under its project's name, so a row is only its own title. A row's
+/// status uses the program status protocol's states (OSC 7501): a symbol
+/// and colour only for the ones that tell the user something (needs them,
+/// done, failed, working); a quiet row's is plain text. The program's own
+/// message, what it asks or what it did, goes under its title.
 struct MenuBarAgentsPanel: View {
     @ObservedObject var model: MenuBarAgentsModel
     /// This app's sessions no open tab shows (`BackgroundSessionsModel`).
     @ObservedObject var background: BackgroundSessionsModel
     @State private var listHeight: CGFloat = 96
+    /// Agents only (Settings › Sessions): background terminals and
+    /// commands are left out.
+    @AppStorage(MenuBarPanelFilter.agentsOnlyKey) private var agentsOnly = false
 
     // Grow the panel to fit its rows so a handful of agents never scrolls; only once
     // the list would exceed this height does it start scrolling.
-    private static let maxListHeight: CGFloat = 460
+    private static let maxListHeight: CGFloat = 520
+
+    /// The background sessions a list shows (`MenuBarPanelFilter`).
+    private func shown(in list: BackgroundSessionsModel) -> [BackgroundSession] {
+        list.sessions.filter {
+            MenuBarPanelFilter.shows($0, isUnread: list.unreadSessionIDs.contains($0.id), agentsOnly: agentsOnly)
+        }
+    }
+
+    private var showsBackground: Bool {
+        ([background] + background.devices).contains { !shown(in: $0).isEmpty }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if model.groups.isEmpty && background.allSessions.isEmpty {
-                Text("No active agents")
+            if model.groups.isEmpty && !showsBackground {
+                Text(agentsOnly ? "No agents" : "No agents or background sessions")
                     .font(.system(size: 13))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -548,10 +668,14 @@ struct MenuBarAgentsPanel: View {
                         if !model.groups.isEmpty {
                             agentList
                         }
-                        if !background.allSessions.isEmpty {
+                        if !model.groups.isEmpty, showsBackground {
+                            Divider().padding(.horizontal, 12).padding(.top, 6)
+                        }
+                        if showsBackground {
                             backgroundSection
                         }
                     }
+                    .padding(.bottom, 6)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
                 }
                 .frame(height: min(listHeight, Self.maxListHeight))
@@ -562,64 +686,56 @@ struct MenuBarAgentsPanel: View {
 
             footer
         }
-        .frame(width: 300)
+        .frame(width: 340)
         .onAppear { background.panelDidAppear() }
         .onDisappear { background.panelDidDisappear() }
     }
 
     private var agentList: some View {
-        // The project header is always shown, even for a single project, so it's
-        // always clear which window an agent belongs to.
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 0) {
+            MenuBarSectionHeader(title: "Agents")
             ForEach(model.groups) { group in
-                Text(group.projectName)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 4)
+                MenuBarProjectHeader(name: group.projectName)
                 ForEach(group.items) { item in
-                    MenuBarAgentRow(item: item) { model.reveal(item) }
+                    MenuBarSessionRow(
+                        glyph: AnyView(MenuBarAgentGlyph(agentKey: item.agentKey)),
+                        title: item.title.isEmpty ? "Agent" : item.title,
+                        message: item.message,
+                        status: item.status ?? MenuBarRowStatus(label: "Running", tone: .busy),
+                        isUnread: item.isUnread,
+                        help: "Show its tab",
+                        open: { model.reveal(item) }
+                    )
                 }
             }
         }
-        .padding(.top, 2)
-        .padding(.bottom, 6)
     }
 
     // Sessions of closed windows or tabs that keep running: a click shows one in a
     // tab (reopening its window); End asks inline, never with an alert, which would
     // take focus and close the panel. End All asks on a project window.
     private var backgroundSection: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 8) {
-                Text("Background sessions")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
-                Spacer(minLength: 8)
-                if background.allSessions.contains(where: { !$0.isRunning }) {
-                    Button("Clear Ended") { background.clearEnded() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .help("Remove every background session whose program ended")
-                }
-                Button("End All…") {
-                    // After the click: the confirmation may activate a project window,
-                    // which closes this panel.
-                    DispatchQueue.main.async { background.confirmEndAll() }
+        VStack(alignment: .leading, spacing: 0) {
+            MenuBarSectionHeader(title: "Background sessions") {
+                HStack(spacing: 10) {
+                    if background.allSessions.contains(where: { !$0.isRunning }) {
+                        Button("Clear Ended") { background.clearEnded() }
+                            .help("Remove every background session whose program ended")
+                    }
+                    Button("End All…") {
+                        // After the click: the confirmation may activate a project window,
+                        // which closes this panel.
+                        DispatchQueue.main.async { background.confirmEndAll() }
+                    }
+                    .help("End every background session")
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
-                .help("End every background session")
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 4)
             // This Mac's, then each device's under its name (phase 3).
-            let devices = background.devices.filter { !$0.sessions.isEmpty }
-            if !devices.isEmpty, !background.sessions.isEmpty {
+            let devices = background.devices.filter { !shown(in: $0).isEmpty }
+            if !devices.isEmpty, !shown(in: background).isEmpty {
                 deviceHeader("This Mac")
             }
             rows(of: background)
@@ -628,8 +744,6 @@ struct MenuBarAgentsPanel: View {
                 rows(of: device)
             }
         }
-        .padding(.top, 2)
-        .padding(.bottom, 6)
     }
 
     private func deviceHeader(_ name: String) -> some View {
@@ -637,21 +751,26 @@ struct MenuBarAgentsPanel: View {
             Image(systemName: name == "This Mac" ? "laptopcomputer" : "desktopcomputer")
             Text(name)
         }
-        .font(.system(size: 11))
-        .foregroundStyle(.tertiary)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 2)
+        .padding(.top, 8)
+        .padding(.bottom, 0)
     }
 
+    /// A list's sessions under their projects' names (the list is sorted by
+    /// project).
     private func rows(of list: BackgroundSessionsModel) -> some View {
-        ForEach(list.sessions) { item in
-            MenuBarBackgroundSessionRow(
-                item: item,
-                isUnread: list.unreadSessionIDs.contains(item.id),
-                open: { list.open(item) },
-                end: { list.end(item) }
-            )
+        ForEach(MenuBarBackgroundGroup.groups(of: shown(in: list))) { group in
+            MenuBarProjectHeader(name: group.projectName)
+            ForEach(group.sessions) { item in
+                MenuBarBackgroundSessionRow(
+                    item: item,
+                    isUnread: list.unreadSessionIDs.contains(item.id),
+                    open: { list.open(item) },
+                    end: { list.end(item) }
+                )
+            }
         }
     }
 
@@ -676,47 +795,221 @@ struct MenuBarAgentsPanel: View {
         .padding(.top, 5)
         .padding(.bottom, 6)
     }
-
 }
 
-private struct MenuBarAgentRow: View {
-    let item: MenuBarAgentItem
-    let action: () -> Void
+/// Which background sessions the panel lists: with Settings › Sessions'
+/// "Show only agents in the menu bar", agents;
+/// otherwise every one but a shell at rest (running no command, reporting
+/// nothing, with no news), which says nothing worth a row. Ended ones stay
+/// for their exit.
+enum MenuBarPanelFilter {
+    static let agentsOnlyKey = "menuBar.agentsOnly"
+
+    static func shows(_ session: BackgroundSession, isUnread: Bool, agentsOnly: Bool) -> Bool {
+        if agentsOnly { return session.kind == .agent }
+        guard session.kind == .terminal, session.isRunning, !session.isBusy, !isUnread else { return true }
+        switch session.programState {
+        case nil, .idle?, .unknown?: return false
+        case .working?, .blocked?, .done?, .error?: return true
+        }
+    }
+}
+
+/// Consecutive background sessions of one project (`BackgroundSessions.classify`
+/// sorts them by project).
+struct MenuBarBackgroundGroup: Identifiable, Equatable {
+    let projectName: String
+    let sessions: [BackgroundSession]
+    var id: String { projectName + "\u{0}" + (sessions.first?.id ?? "") }
+
+    static func groups(of sessions: [BackgroundSession]) -> [MenuBarBackgroundGroup] {
+        var groups: [MenuBarBackgroundGroup] = []
+        for session in sessions {
+            if let last = groups.last, last.projectName == session.projectName {
+                groups[groups.count - 1] = MenuBarBackgroundGroup(projectName: last.projectName, sessions: last.sessions + [session])
+            } else {
+                groups.append(MenuBarBackgroundGroup(projectName: session.projectName, sessions: [session]))
+            }
+        }
+        return groups
+    }
+}
+
+private struct MenuBarSectionHeader<Trailing: View>: View {
+    let title: String
+    let trailing: Trailing
+
+    init(title: String, @ViewBuilder trailing: () -> Trailing = { EmptyView() }) {
+        self.title = title
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            trailing
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 12)
+        .padding(.bottom, 2)
+    }
+}
+
+private struct MenuBarProjectHeader: View {
+    let name: String
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "folder")
+                .font(.system(size: 10))
+            Text(name)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(.tertiary)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
+    }
+}
+
+/// A row: its glyph, its title (bold while it has news the user has not
+/// seen), the program's message under it, and its status on the right.
+/// `trailing` replaces the status while hovered (a background session's
+/// End).
+private struct MenuBarSessionRow<Trailing: View>: View {
+    let glyph: AnyView
+    let title: String
+    let message: String
+    let status: MenuBarRowStatus
+    let isUnread: Bool
+    let help: String
+    let open: () -> Void
+    var onHover: (Bool) -> Void = { _ in }
+    @ViewBuilder var trailing: () -> Trailing
     @State private var isHovering = false
 
     var body: some View {
-        Button(action: action) {
+        VStack(alignment: .leading, spacing: 1) {
             HStack(spacing: 8) {
-                MenuBarAgentGlyph(agentKey: item.agentKey)
-                    .frame(width: 14, height: 14)
-                Text(item.title.isEmpty ? "Agent" : item.title)
-                    .font(.system(size: 13))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 8)
-                HStack(spacing: 7) {
-                    Text(item.activity.menuBarLabel)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                    Circle()
-                        .fill(item.activity.menuBarColor)
-                        .frame(width: 7, height: 7)
+                Button(action: open) {
+                    HStack(spacing: 8) {
+                        glyph
+                            .frame(width: 14, height: 14)
+                        Text(title)
+                            .font(.system(size: 13, weight: isUnread ? .semibold : .regular))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(help)
+
+                if isHovering {
+                    trailing()
+                } else {
+                    MenuBarStatusBadge(status: status)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .background(MenuBarRowHighlight(isActive: isHovering))
+            if !message.isEmpty, message != title {
+                // Under the title, across the row's width.
+                Button(action: open) {
+                    Text(message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.leading, 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(help)
+            }
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(MenuBarRowHighlight(isActive: isHovering))
+        .onHover { hovering in
+            isHovering = hovering
+            onHover(hovering)
+        }
         .padding(.horizontal, 6)
     }
 }
 
-// A background session: its kind's glyph, its name and project, and what it does
-// now. Hovering swaps the status for End; a running session's End asks once more
+extension MenuBarSessionRow where Trailing == MenuBarStatusBadge {
+    init(glyph: AnyView, title: String, message: String, status: MenuBarRowStatus, isUnread: Bool, help: String, open: @escaping () -> Void) {
+        self.glyph = glyph
+        self.title = title
+        self.message = message
+        self.status = status
+        self.isUnread = isUnread
+        self.help = help
+        self.open = open
+        self.trailing = { MenuBarStatusBadge(status: status) }
+    }
+}
+
+/// A status: a symbol and its label in the tone's colour for the states
+/// that tell the user something, a spinner for working, plain secondary
+/// text for the rest.
+struct MenuBarStatusBadge: View {
+    let status: MenuBarRowStatus
+
+    var body: some View {
+        HStack(spacing: 4) {
+            switch status.tone {
+            case .working:
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.8)
+                    .frame(width: 12, height: 12)
+            case .attention, .done, .failed:
+                Image(systemName: Self.symbol(for: status.tone))
+                    .font(.system(size: 11, weight: .semibold))
+            case .busy, .quiet:
+                EmptyView()
+            }
+            Text(status.label)
+                .font(.system(size: 11, weight: status.tone == .attention ? .semibold : .regular))
+                .lineLimit(1)
+        }
+        .foregroundStyle(Self.color(for: status.tone))
+        .fixedSize()
+    }
+
+    static func symbol(for tone: MenuBarRowStatus.Tone) -> String {
+        switch tone {
+        case .attention: "exclamationmark.circle.fill"
+        case .done: "checkmark.circle.fill"
+        case .failed: "xmark.octagon.fill"
+        case .working, .busy, .quiet: ""
+        }
+    }
+
+    static func color(for tone: MenuBarRowStatus.Tone) -> Color {
+        switch tone {
+        case .attention: Color(nsColor: .systemOrange)
+        case .done: Color(nsColor: .systemGreen)
+        case .failed: Color(nsColor: .systemRed)
+        case .working: Color(nsColor: .systemBlue)
+        case .busy: Color(nsColor: .secondaryLabelColor)
+        case .quiet: Color(nsColor: .tertiaryLabelColor)
+        }
+    }
+}
+
+// A background session: its kind's glyph, its name and what it does now.
+// Hovering swaps the status for End; a running session's End asks once more
 // inline ("End Session"), an ended one is only removed. The confirmation takes the
 // same spot, so it ignores clicks for a moment: a double click on End is not a yes.
 private struct MenuBarBackgroundSessionRow: View {
@@ -726,56 +1019,21 @@ private struct MenuBarBackgroundSessionRow: View {
     let isUnread: Bool
     let open: () -> Void
     let end: () -> Void
-    @State private var isHovering = false
     @State private var isConfirmingEnd = false
     @State private var confirmationShownAt = Date.distantPast
 
     var body: some View {
-        HStack(spacing: 8) {
-            Button(action: open) {
-                HStack(spacing: 8) {
-                    glyph
-                        .frame(width: 14, height: 14)
-                    Text(BackgroundSessionPresentation.rowTitle(of: item))
-                        .font(.system(size: 13))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    if let detail = BackgroundSessionPresentation.detail(of: item) {
-                        // Its own room before the title takes the rest: a
-                        // long title truncates, the project stays readable.
-                        Text(detail)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .frame(maxWidth: 110, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .layoutPriority(1)
-                    }
-                    if isUnread {
-                        Circle()
-                            .fill(Color.blue)
-                            .frame(width: 6, height: 6)
-                            .help("Rang its bell, sent a notification, or its program finished or needs you")
-                    }
-                    Spacer(minLength: 8)
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Show in a tab")
-
-            trailing
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(MenuBarRowHighlight(isActive: isHovering))
-        .onHover { hovering in
-            isHovering = hovering
-            if !hovering { isConfirmingEnd = false }
-        }
-        .padding(.horizontal, 6)
+        MenuBarSessionRow(
+            glyph: AnyView(glyph),
+            title: BackgroundSessionPresentation.rowTitle(of: item),
+            message: item.programMessage,
+            status: BackgroundSessionPresentation.menuBarStatus(of: item),
+            isUnread: isUnread,
+            help: "Show in a tab",
+            open: open,
+            onHover: { if !$0 { isConfirmingEnd = false } },
+            trailing: { trailing }
+        )
     }
 
     @ViewBuilder
@@ -783,20 +1041,25 @@ private struct MenuBarBackgroundSessionRow: View {
         switch item.kind {
         case .agent:
             MenuBarAgentGlyph(agentKey: item.agentKey ?? item.title)
-        case .command:
-            Image(systemName: "play.fill")
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-        case .terminal:
-            Image(systemName: "terminal")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+        case .command, .terminal:
+            // What it runs, by the logo its sidebar row shows (`sc ui`,
+            // `python3.15`), else its kind's symbol.
+            if let name = SidebarTerminalProgramFormatter.logoResourceName(
+                command: BackgroundSessionPresentation.rowTitle(of: item),
+                foreground: item.foregroundName
+            ), let image = AgentLogoLoader.image(named: name) {
+                MenuBarLogo(image: image)
+            } else {
+                Image(systemName: item.kind == .command ? "play.fill" : "terminal")
+                    .font(.system(size: item.kind == .command ? 10 : 11))
+                    .foregroundStyle(.secondary)
+            }
         }
     }
 
     @ViewBuilder
     private var trailing: some View {
-        if isHovering, item.isRunning {
+        if item.isRunning {
             if isConfirmingEnd {
                 Button {
                     guard BackgroundSessionPresentation.acceptsConfirmation(shownAt: confirmationShownAt) else { return }
@@ -823,35 +1086,12 @@ private struct MenuBarBackgroundSessionRow: View {
                 .buttonStyle(.plain)
                 .help("End this session: its program stops.")
             }
-        } else if isHovering {
+        } else {
             Button("Remove", action: end)
                 .buttonStyle(.plain)
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .help("Remove this ended session and its final screen.")
-        } else {
-            HStack(spacing: 7) {
-                Text(BackgroundSessionPresentation.statusText(of: item))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                if let color = Self.color(for: BackgroundSessionPresentation.tone(of: item)) {
-                    Circle()
-                        .fill(color)
-                        .frame(width: 7, height: 7)
-                }
-            }
-        }
-    }
-
-    private static func color(for tone: BackgroundSessionPresentation.Tone) -> Color? {
-        switch tone {
-        case .attention: Color(nsColor: .systemOrange)
-        case .finished: Color.pink
-        case .failed: Color(nsColor: .systemRed)
-        case .active: Color(nsColor: .systemBlue)
-        case .idle: Color(nsColor: .tertiaryLabelColor)
-        case .ended: nil
         }
     }
 }
@@ -865,11 +1105,7 @@ private struct MenuBarAgentGlyph: View {
     var body: some View {
         if let name = AgentToolBrand.logoResourceName(forAgentKey: agentKey),
            let image = AgentLogoLoader.image(named: name) {
-            Image(nsImage: image)
-                .resizable()
-                .renderingMode(.template)
-                .scaledToFit()
-                .foregroundStyle(Color.primary.opacity(0.85))
+            MenuBarLogo(image: image)
         } else {
             Image(systemName: "terminal")
                 .font(.system(size: 11))
@@ -878,7 +1114,20 @@ private struct MenuBarAgentGlyph: View {
     }
 }
 
-/// Loads an agent's logo SVG (`Resources/AgentLogos`) for template rendering;
+/// A logo as a template, tinted to the label colour.
+private struct MenuBarLogo: View {
+    let image: NSImage
+
+    var body: some View {
+        Image(nsImage: image)
+            .resizable()
+            .renderingMode(.template)
+            .scaledToFit()
+            .foregroundStyle(Color.primary.opacity(0.85))
+    }
+}
+
+/// Loads an agent's or program's logo SVG (`Resources/AgentLogos`, `ProgramLogos`) for template rendering;
 /// the menu-bar agent list and the Omni bar share it.
 enum AgentLogoLoader {
     @MainActor private static var cache: [String: NSImage?] = [:]
@@ -887,6 +1136,7 @@ enum AgentLogoLoader {
         // `.process` flattens the resource tree, so the SVGs live at the bundle root,
         // not under AgentLogos/ — try the subdirectory first, then the flattened path.
         let url = CherryResources.bundle.url(forResource: name, withExtension: "svg", subdirectory: "AgentLogos")
+            ?? CherryResources.bundle.url(forResource: name, withExtension: "svg", subdirectory: "ProgramLogos")
             ?? CherryResources.bundle.url(forResource: name, withExtension: "svg")
         let image = url.flatMap { NSImage(contentsOf: $0) }
         cache[name] = image

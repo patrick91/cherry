@@ -159,8 +159,23 @@ struct AppShortcutMonitor: NSViewRepresentable {
         var visibleCommands: [ProjectCommandDefinition]
         var projectFeatures: ProjectFeatureSettings
         var openSettings: () -> Void
-        weak var window: NSWindow?
+        weak var window: NSWindow? {
+            didSet {
+                if window !== oldValue { observeResignKey() }
+            }
+        }
         private nonisolated(unsafe) var monitor: Any?
+        private nonisolated(unsafe) var resignKeyObserver: Any?
+        private var sidebarPeekTask: Task<Void, Never>?
+        /// Where the pointer was when ⌘ went down alone.
+        private var sidebarPeekPointer: NSPoint?
+
+        /// How long ⌘ is held alone before a hidden sidebar shows: a quick
+        /// ⌘2 never shows it.
+        static let sidebarPeekDelay: Duration = .milliseconds(400)
+        /// How far the pointer may move meanwhile, in points: further, and ⌘
+        /// is held to aim a ⌘-click (a link, a path for Quick View).
+        static let sidebarPeekPointerSlop: CGFloat = 4
 
         init(
             repository: RepositoryWorkspace? = nil,
@@ -187,10 +202,17 @@ struct AppShortcutMonitor: NSViewRepresentable {
             if let monitor {
                 NSEvent.removeMonitor(monitor)
             }
+            if let resignKeyObserver {
+                NotificationCenter.default.removeObserver(resignKeyObserver)
+            }
         }
 
         private func install() {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            // Mouse downs and scrolls only end the sidebar peek.
+            let events: NSEvent.EventTypeMask = [
+                .keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel,
+            ]
+            monitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
                 let consumed = MainActor.assumeIsolated {
                     self?.handle(event) ?? false
                 }
@@ -200,12 +222,14 @@ struct AppShortcutMonitor: NSViewRepresentable {
 
         private func handle(_ event: NSEvent) -> Bool {
             guard event.window === window else {
-                chromeState?.isCommandKeyPressed = false
+                chromeState?.noteCommandKey(pressed: false)
+                endSidebarPeek()
                 return false
             }
 
             let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            chromeState?.isCommandKeyPressed = modifiers.contains(.command)
+            chromeState?.noteCommandKey(pressed: modifiers.contains(.command))
+            updateSidebarPeek(for: event, modifiers: modifiers)
 
             guard event.type == .keyDown else { return false }
 
@@ -273,6 +297,113 @@ struct AppShortcutMonitor: NSViewRepresentable {
                 NSApp.terminate(nil)
             case .openSettings:
                 openSettings()
+            }
+        }
+
+        // MARK: Sidebar peek
+
+        /// Holding ⌘ alone for `sidebarPeekDelay` in a window whose sidebar
+        /// is hidden shows it floating, with its ⌘1…9 hints, until ⌘ is
+        /// released. ⌘ with another key (⌘C, ⌘T) is a shortcut: the key ends
+        /// the wait, or the peek, except a digit, which switches tabs while
+        /// the peek shows them. A mouse down or scroll ends it unless the
+        /// pointer is on the sidebar, so ⌘-click and ⌘-scroll work as before.
+        private func updateSidebarPeek(for event: NSEvent, modifiers: NSEvent.ModifierFlags) {
+            let held = modifiers.subtracting([.capsLock, .numericPad, .function])
+            switch event.type {
+            case .flagsChanged:
+                if held == .command {
+                    if sidebarPeekTask == nil, chromeState?.isSidebarPeeking != true {
+                        scheduleSidebarPeek()
+                    }
+                } else {
+                    endSidebarPeek()
+                }
+            case .keyDown:
+                cancelSidebarPeekWait()
+                let isDigit = event.charactersIgnoringModifiers.map { "123456789".contains($0) && $0.count == 1 }
+                    ?? false
+                if !(held == .command && isDigit) {
+                    endSidebarPeek()
+                }
+            case .keyUp:
+                break
+            default:
+                cancelSidebarPeekWait()
+                if !isPointerOverPeekedSidebar() {
+                    endSidebarPeek()
+                }
+            }
+        }
+
+        private func scheduleSidebarPeek() {
+            sidebarPeekPointer = NSEvent.mouseLocation
+            sidebarPeekTask = Task { @MainActor [weak self] in
+                do {
+                    try await Task.sleep(for: Self.sidebarPeekDelay)
+                } catch {
+                    return
+                }
+                guard let self else { return }
+                sidebarPeekTask = nil
+                if sidebarPeekIsAllowed() {
+                    chromeState?.setSidebarPeeking(true)
+                }
+            }
+        }
+
+        /// Whether the peek may show now: the setting is on, ⌘ alone is
+        /// still held in this key window, its sidebar is hidden and not shown
+        /// already, nothing covers it, and the pointer stayed where it was
+        /// and is not where the sidebar comes (it would cover what the
+        /// pointer is on).
+        private func sidebarPeekIsAllowed() -> Bool {
+            guard TerminalSettings.shared.peekSidebarOnCommandHold,
+                  let window, let chromeState,
+                  NSApp.isActive, window.isKeyWindow, window.attachedSheet == nil,
+                  chromeState.isSidebarHidden, !chromeState.isSidebarRevealed, !chromeState.isOmniBarPresented,
+                  NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                      .subtracting([.capsLock, .numericPad, .function]) == .command
+            else {
+                return false
+            }
+            if let start = sidebarPeekPointer {
+                let now = NSEvent.mouseLocation
+                if hypot(now.x - start.x, now.y - start.y) > Self.sidebarPeekPointerSlop {
+                    return false
+                }
+            }
+            return !isPointerOverPeekedSidebar()
+        }
+
+        private func isPointerOverPeekedSidebar() -> Bool {
+            guard let chromeState else { return false }
+            // The floating sidebar is the docked one's width, 3 pt in.
+            return chromeState.isCursorActuallyOverLeadingSidebar(width: chromeState.dockedSidebarWidth + 3)
+        }
+
+        private func cancelSidebarPeekWait() {
+            sidebarPeekTask?.cancel()
+            sidebarPeekTask = nil
+        }
+
+        private func endSidebarPeek() {
+            cancelSidebarPeekWait()
+            chromeState?.setSidebarPeeking(false)
+        }
+
+        /// A window that resigns key (⌘Tab, another window) never hears ⌘
+        /// go up, so the peek ends then.
+        private func observeResignKey() {
+            if let resignKeyObserver {
+                NotificationCenter.default.removeObserver(resignKeyObserver)
+            }
+            resignKeyObserver = window.map { window in
+                NotificationCenter.default.addObserver(
+                    forName: NSWindow.didResignKeyNotification, object: window, queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.endSidebarPeek() }
+                }
             }
         }
 

@@ -278,6 +278,118 @@ pub fn process_name(pid: libc::pid_t) -> String {
     }
 }
 
+/// A process's parent and the user it runs as; None when it cannot be read
+/// (it is gone, or another user's that the kernel does not show).
+pub fn parent_and_user(pid: libc::pid_t) -> Option<(libc::pid_t, libc::uid_t)> {
+    #[cfg(target_os = "macos")]
+    {
+        bsd_info(pid).map(|info| (info.pbi_ppid as libc::pid_t, info.pbi_uid))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+        // After the parenthesised command name: the state, then the parent.
+        let end = stat.iter().rposition(|&b| b == b')')?;
+        let fields = std::str::from_utf8(&stat[end + 1..]).ok()?;
+        let parent = fields.split_ascii_whitespace().nth(1)?.parse().ok()?;
+        let user = std::fs::metadata(format!("/proc/{pid}")).ok()?.uid();
+        Some((parent, user))
+    }
+}
+
+/// A process's working directory; None when it cannot be read.
+pub fn working_directory(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use std::os::unix::ffi::OsStrExt;
+        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        if libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&mut info as *mut libc::proc_vnodepathinfo).cast(),
+            size,
+        ) != size
+        {
+            return None;
+        }
+        let path = std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast());
+        (!path.to_bytes().is_empty()).then(|| std::ffi::OsStr::from_bytes(path.to_bytes()).into())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+}
+
+/// A process's arguments as the system keeps them (`argv`, which the
+/// process may have rewritten); None when they cannot be read or are not
+/// UTF-8.
+pub fn arguments(pid: libc::pid_t) -> Option<Vec<String>> {
+    #[cfg(target_os = "macos")]
+    let bytes = {
+        // KERN_PROCARGS2: argc, the executable's path, padding, then argv,
+        // each NUL-terminated, then the environment.
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+        let mut size: libc::size_t = 0;
+        let mut length = 0;
+        unsafe {
+            if libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            {
+                return None;
+            }
+            let mut buffer = vec![0u8; size];
+            if libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            ) != 0
+            {
+                return None;
+            }
+            buffer.truncate(size);
+            if buffer.len() >= 4 {
+                length = i32::from_ne_bytes(buffer[..4].try_into().ok()?);
+            }
+            let rest = buffer.get(4..)?;
+            let path_end = rest.iter().position(|&b| b == 0)?;
+            let start = path_end + rest[path_end..].iter().position(|&b| b != 0)?;
+            let mut out = Vec::new();
+            for part in rest[start..]
+                .split(|&b| b == 0)
+                .take(usize::try_from(length).ok()?)
+            {
+                out.extend_from_slice(part);
+                out.push(0);
+            }
+            out
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut arguments: Vec<String> = Vec::new();
+    for part in bytes
+        .strip_suffix(&[0])
+        .unwrap_or(&bytes)
+        .split(|&b| b == 0)
+    {
+        arguments.push(String::from_utf8(part.to_vec()).ok()?);
+    }
+    (!arguments.is_empty() && !bytes.is_empty()).then_some(arguments)
+}
+
 /// Where this process's executable is now. The kernel follows it when it,
 /// or a directory above it such as an app bundle, is moved or renamed. None
 /// once it was deleted.

@@ -901,6 +901,12 @@ private func unpromptedToast(dismissed: Recorder<Int>) -> ProjectWindowToast {
     let narrow = CGSize(width: 300, height: 400)
     let edgeBar = CGRect(x: 0, y: 400 - 14 - 36, width: 20, height: 36)
     #expect(ProjectWindowToastOverlay.bottomInset(above: [edgeBar], in: narrow) == CGFloat(14 + 36 + 8))
+    // A card with a thumbnail (236 wide) sits at the trailing edge, from 748
+    // to 984: the centered bar is beside it, a bar on the right is under it.
+    #expect(ProjectWindowToastOverlay.bottomInset(above: [bar], in: pane, trailingWidth: 236) == 14)
+    let right = CGRect(x: 800, y: 600 - 14 - 36, width: 180, height: 36)
+    #expect(ProjectWindowToastOverlay.bottomInset(above: [right], in: pane, trailingWidth: 236) == CGFloat(14 + 36 + 8))
+    #expect(ProjectWindowToastOverlay.bottomInset(above: [right], in: pane) == 14)
 }
 
 // MARK: - Tabs closed together

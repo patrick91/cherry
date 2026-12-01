@@ -993,6 +993,8 @@ struct CherryApp: App {
     /// Only the count: the list itself would re-evaluate the app's body.
     @StateObject private var backgroundSessions = BackgroundSessionsModel.shared.summary
     @State private var controlServer: CherryControlServer?
+    /// Settings › Interface › Design Playgrounds: the Tab menu's playground items.
+    @AppStorage(DesignPlaygrounds.showsKey) private var showsDesignPlaygrounds = false
     @Environment(\.openWindow) private var openWindow
     @FocusedValue(\.terminalWorkspace) private var focusedWorkspace
     @FocusedValue(\.projectWindowChromeState) private var focusedChromeState
@@ -1021,6 +1023,9 @@ struct CherryApp: App {
         // Native surfaces take the user's own Ghostty keybinds (read when
         // the first one needs them; tests never read the user's files).
         TerminalSettings.readsUserGhosttyConfiguration = true
+        // A ⌘-click on a file's path previews it while Settings › Terminal
+        // says so (tests' surfaces leave links to `TerminalLinkOpening`).
+        QuickViewOpening.followSettings()
         RemoteViewCrashGuard.installIfNeeded()
         // Helpers and adapters start with the last run's login environment
         // while this run's is captured (`LoginEnvironmentCache`).
@@ -1127,7 +1132,11 @@ struct CherryApp: App {
                         ProjectWindowRegistry.shared.activeTodoStore
                     }, chromeStateProvider: {
                         ProjectWindowRegistry.shared.activeChromeState
-                    }, openProjectProvider: { projectRoot in
+                    }, openProjectProvider: { projectRoot, focus in
+                        guard focus else {
+                            showProjectInBackground(projectRoot)
+                            return
+                        }
                         showProject(projectRoot)
                     }, socketURL: socketURL)
                     // MCP tasks survive a relaunch: the last run's are read
@@ -1240,25 +1249,15 @@ struct CherryApp: App {
                 .disabled(focusedWorkspace?.selectedSession == nil || focusedChromeState == nil)
             }
 
-            CommandMenu("Prototype") {
+            CommandGroup(after: .sidebar) {
                 Button(focusedChromeState?.isSidebarHidden == true ? "Show Sidebar" : "Hide Sidebar") {
                     keyWindowChromeState?.toggleSidebar()
                 }
                 .keyboardShortcut(CherryShortcut.hideSidebar.keyboardShortcut)
                 .disabled(focusedChromeState == nil)
+            }
 
-                Button(focusedChromeState?.isSidebarPlaygroundPresented == true ? "Hide Sidebar Icon Playground" : "Show Sidebar Icon Playground") {
-                    keyWindowChromeState?.toggleSidebarPlayground()
-                }
-                .disabled(focusedChromeState == nil)
-
-                Button(focusedChromeState?.isCommandPalettePlaygroundPresented == true ? "Hide Omni Bar Playground" : "Show Omni Bar Playground") {
-                    keyWindowChromeState?.toggleCommandPalettePlayground()
-                }
-                .disabled(focusedChromeState == nil)
-
-                Divider()
-
+            CommandMenu("Tab") {
                 Button("New Tab") {
                     keyWindowWorkspace?.addSession()
                 }
@@ -1330,6 +1329,21 @@ struct CherryApp: App {
                 }
                 .keyboardShortcut(CherryShortcut.clearScrollback.keyboardShortcut)
                 .disabled(focusedWorkspace == nil)
+
+                // Settings › Interface › Design Playgrounds.
+                if showsDesignPlaygrounds {
+                    Divider()
+
+                    Button(focusedChromeState?.isSidebarPlaygroundPresented == true ? "Hide Sidebar Icon Playground" : "Show Sidebar Icon Playground") {
+                        keyWindowChromeState?.toggleSidebarPlayground()
+                    }
+                    .disabled(focusedChromeState == nil)
+
+                    Button(focusedChromeState?.isCommandPalettePlaygroundPresented == true ? "Hide Omni Bar Playground" : "Show Omni Bar Playground") {
+                        keyWindowChromeState?.toggleCommandPalettePlayground()
+                    }
+                    .disabled(focusedChromeState == nil)
+                }
             }
 
             CommandMenu("Agents") {
@@ -1390,8 +1404,17 @@ struct CherryApp: App {
     /// forward, or opens its primary window.
     private func showProject(_ projectRoot: String) {
         agentSettings.markProjectOpened(projectRoot)
+        ProjectWindowRegistry.shared.cancelBackgroundOpening(projectRoot: projectRoot)
         guard !ProjectWindowRegistry.shared.focus(projectRoot: projectRoot) else { return }
         openWindow(id: Self.projectWindowSceneID, value: ProjectWindowValue.primary(projectRoot))
+    }
+
+    /// An agent's `open_project`: opens `projectRoot`'s project's primary
+    /// window behind the user's, and leaves an open one where it is.
+    private func showProjectInBackground(_ projectRoot: String) {
+        ProjectWindowRegistry.shared.openInBackground(projectRoot: projectRoot) {
+            openWindow(id: Self.projectWindowSceneID, value: ProjectWindowValue.primary(projectRoot))
+        }
     }
 }
 
@@ -1546,7 +1569,9 @@ private struct ProjectWorkspaceView: View {
         _repository = StateObject(wrappedValue: RepositoryWorkspace(
             projectRoot: projectRoot,
             windowID: windowID,
-            backendPolicy: hosting.profile.isThisMac ? .userSettings : .remote(hosting, windowGridWait: .standard),
+            backendPolicy: hosting.profile.isThisMac
+                ? .userSettings
+                : .remote(hosting, windowGridWait: .standard, agentConversations: .device(hosting)),
             stateStore: .shared,
             // An unknown device's saved tabs stay saved as they are.
             sessionRestorer: hosting.profile.isKnownDevice

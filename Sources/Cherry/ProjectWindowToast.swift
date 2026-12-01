@@ -33,6 +33,26 @@ struct ProjectWindowToast: Identifiable {
         case long
     }
 
+    /// A picture of what the toast is about (files an agent shared,
+    /// `QuickViewShare`): with one, the toast is a card in the pane's
+    /// bottom trailing corner, its picture above its text, as a screenshot
+    /// tool shows the shot it just took. A click on the picture is its
+    /// first action; the file it was made from can be dragged out.
+    struct Thumbnail {
+        struct Loaded {
+            let image: NSImage?
+            /// The file here the picture is of, which a drag takes.
+            let file: URL?
+        }
+
+        /// How many files it stands for: more than one stacks the card.
+        let count: Int
+        /// What shows until `load` answers, and when it has no picture: the
+        /// file's kind's icon.
+        let placeholder: NSImage
+        let load: @MainActor () async -> Loaded?
+    }
+
     /// The symbol a closed tab's toast shows.
     static let closedSymbolName = "xmark.circle.fill"
 
@@ -58,6 +78,8 @@ struct ProjectWindowToast: Identifiable {
     let pausesWhileUnattended: Bool
     /// The SF Symbol beside its text.
     let symbolName: String
+    /// With one, it shows as a card with a picture (`Thumbnail`).
+    let thumbnail: Thumbnail?
     /// Runs once when it leaves the screen by its dismiss button, by its
     /// time running out or by one of its actions (before the action); not
     /// when another toast replaces it or its window closes.
@@ -72,6 +94,7 @@ struct ProjectWindowToast: Identifiable {
         isUnprompted: Bool = false,
         pausesWhileUnattended: Bool = false,
         symbolName: String = "play.circle.fill",
+        thumbnail: Thumbnail? = nil,
         onDismiss: (@MainActor () -> Void)? = nil
     ) {
         self.name = name
@@ -82,6 +105,7 @@ struct ProjectWindowToast: Identifiable {
         self.isUnprompted = isUnprompted
         self.pausesWhileUnattended = isUnprompted || pausesWhileUnattended
         self.symbolName = symbolName
+        self.thumbnail = thumbnail
         self.onDismiss = onDismiss
     }
 
@@ -90,12 +114,15 @@ struct ProjectWindowToast: Identifiable {
         predicate: String,
         message: String? = nil,
         action: Action? = nil,
+        length: Length = .standard,
         pausesWhileUnattended: Bool = false,
-        symbolName: String = "play.circle.fill"
+        symbolName: String = "play.circle.fill",
+        thumbnail: Thumbnail? = nil
     ) {
         self.init(
             name: name, predicate: predicate, message: message, actions: action.map { [$0] } ?? [],
-            pausesWhileUnattended: pausesWhileUnattended, symbolName: symbolName
+            length: length, pausesWhileUnattended: pausesWhileUnattended, symbolName: symbolName,
+            thumbnail: thumbnail
         )
     }
 
@@ -504,16 +531,26 @@ struct ProjectWindowToastOverlay: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let bottom = Self.bottomInset(above: obstacles.map { proxy[$0] }, in: proxy.size)
-            ZStack(alignment: .bottom) {
+            let card = toasts.current?.thumbnail != nil
+            let bottom = Self.bottomInset(
+                above: obstacles.map { proxy[$0] }, in: proxy.size,
+                trailingWidth: card ? ProjectWindowThumbnailToastView.width : nil
+            )
+            ZStack(alignment: card ? .bottomTrailing : .bottom) {
                 if let toast = toasts.current {
-                    ProjectWindowToastView(toast: toast, toasts: toasts)
-                        .frame(maxWidth: Self.maxWidth)
-                        .id(toast.id)
-                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    if let thumbnail = toast.thumbnail {
+                        ProjectWindowThumbnailToastView(toast: toast, thumbnail: thumbnail, toasts: toasts)
+                            .id(toast.id)
+                            .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                    } else {
+                        ProjectWindowToastView(toast: toast, toasts: toasts)
+                            .frame(maxWidth: Self.maxWidth)
+                            .id(toast.id)
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: card ? .bottomTrailing : .bottom)
             .padding(.horizontal, Self.horizontalInset)
             .padding(.bottom, bottom)
             .animation(reduceMotion ? .easeInOut(duration: 0.18) : .snappy(duration: 0.26), value: toasts.current?.id)
@@ -528,10 +565,11 @@ struct ProjectWindowToastOverlay: View {
 
     /// How far above the bottom of a pane of `size` the toast sits: where
     /// the bottom bars do, or `spacingAboveBars` above the highest one of
-    /// `bars` (frames in the pane) under its column. Pure, for tests.
-    static func bottomInset(above bars: [CGRect], in size: CGSize) -> CGFloat {
-        let width = min(maxWidth, max(0, size.width - 2 * horizontalInset))
-        let left = (size.width - width) / 2
+    /// `bars` (frames in the pane) under its column: centered, or a card of
+    /// `trailingWidth` at the trailing edge. Pure, for tests.
+    static func bottomInset(above bars: [CGRect], in size: CGSize, trailingWidth: CGFloat? = nil) -> CGFloat {
+        let width = min(trailingWidth ?? maxWidth, max(0, size.width - 2 * horizontalInset))
+        let left = trailingWidth == nil ? (size.width - width) / 2 : size.width - horizontalInset - width
         let right = left + width
         let tops = bars.filter { $0.maxX > left && $0.minX < right && !$0.isEmpty }.map(\.minY)
         guard let top = tops.min() else { return bottomInset }
@@ -650,6 +688,181 @@ private struct ProjectWindowToastView: View {
                         .fill(Color.primary.opacity(isDismissHovered ? 0.1 : 0))
                 }
                 .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .onHover { isDismissHovered = $0 }
+        .help("Dismiss")
+        .accessibilityLabel("Dismiss")
+    }
+}
+
+/// A toast with a picture (`ProjectWindowToast.Thumbnail`): a card whose
+/// picture opens it (its first action) and can be dragged out as the file,
+/// with its title and message under it. Hovering shows its action and the
+/// dismiss button over the picture, and stops its time as any toast's.
+struct ProjectWindowThumbnailToastView: View {
+    static let width: CGFloat = 236
+    static let pictureHeight: CGFloat = 148
+
+    let toast: ProjectWindowToast
+    let thumbnail: ProjectWindowToast.Thumbnail
+    let toasts: ProjectWindowToasts
+    @State private var loaded: ProjectWindowToast.Thumbnail.Loaded?
+    @State private var isHovered = false
+    @State private var isDismissHovered = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            picture
+            caption
+        }
+        .frame(width: Self.width)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+        }
+        .background(alignment: .top) {
+            // More than one file: the others are cards behind it.
+            if thumbnail.count > 1 {
+                ForEach(1...min(2, thumbnail.count - 1), id: \.self) { depth in
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(.regularMaterial)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+                        }
+                        .padding(.horizontal, CGFloat(depth) * 8)
+                        .offset(y: CGFloat(depth) * -5)
+                        .zIndex(-Double(depth))
+                }
+            }
+        }
+        .shadow(color: Color.black.opacity(0.22), radius: 14, y: 6)
+        .background(ToastPointerProbe(toasts: toasts, id: toast.id))
+        .background(ToastAttentionProbe(toasts: toasts, id: toast.id))
+        .onHover { hovering in
+            isHovered = hovering
+            toasts.setHovering(hovering, id: toast.id)
+        }
+        .animation(.easeOut(duration: 0.12), value: isHovered)
+        .task(id: toast.id) {
+            loaded = await thumbnail.load()
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var picture: some View {
+        ZStack {
+            Color.primary.opacity(0.06)
+            if let image = loaded?.image {
+                Image(nsImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+                    .padding(6)
+            } else {
+                Image(nsImage: thumbnail.placeholder)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: 72, height: 72)
+            }
+            if isHovered {
+                Color.black.opacity(0.28)
+                if let action = toast.action {
+                    Button {
+                        toasts.performAction(of: toast.id)
+                    } label: {
+                        Text(action.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 5)
+                            .background(.regularMaterial, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .focusable(false)
+                }
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            dismissButton
+                .padding(6)
+                .opacity(isHovered ? 1 : 0)
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if thumbnail.count > 1 {
+                Text(verbatim: "\(thumbnail.count)")
+                    .font(.system(size: 11, weight: .bold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor, in: Capsule())
+                    .padding(8)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(height: Self.pictureHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding([.horizontal, .top], 6)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            toasts.performAction(of: toast.id)
+        }
+        .onDrag {
+            guard let file = loaded?.file else { return NSItemProvider() }
+            return NSItemProvider(contentsOf: file) ?? NSItemProvider()
+        }
+        .help(toast.action.map { "\($0.title) — or drag the file out" } ?? "")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: toast.title))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction {
+            toasts.performAction(of: toast.id)
+        }
+    }
+
+    private var caption: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                if !toast.name.isEmpty {
+                    Text(verbatim: toast.name)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                Text(verbatim: toast.predicate)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .layoutPriority(1)
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .accessibilityHidden(true)
+
+            if let message = toast.message {
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.top, 7)
+        .padding(.bottom, 9)
+    }
+
+    private var dismissButton: some View {
+        Button {
+            toasts.dismiss(id: toast.id)
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(isDismissHovered ? .primary : .secondary)
+                .frame(width: 20, height: 20)
+                .background(.regularMaterial, in: Circle())
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .focusable(false)

@@ -147,6 +147,9 @@ pub struct Batch {
     /// position in `terminal` (the length `terminal` had when it came), so
     /// that it is reported in order with what the terminal reports.
     pub notifications: Vec<(usize, Vec<u8>)>,
+    /// Complete program resume reports (OSC 7577), for the holder only
+    /// (`resume`): no terminal or renderer acts on them.
+    pub resume_reports: Vec<Vec<u8>>,
     /// `terminal` holds a query the host answers: its reply goes to the
     /// program once the host terminal has parsed it.
     pub answered: bool,
@@ -168,6 +171,7 @@ impl Batch {
                 .into_iter()
                 .map(|(at, sequence)| (terminal_base + at, sequence)),
         );
+        self.resume_reports.extend(next.resume_reports);
         self.answered |= next.answered;
     }
 
@@ -205,6 +209,14 @@ impl Batch {
 
     /// A complete token, routed.
     fn token(&mut self, token: &[u8]) {
+        if token.starts_with(PROGRAM_RESUME) {
+            // Never shown, nor parsed by the host terminal (which ignores
+            // it): the holder verifies it.
+            if token.len() <= crate::resume::MAX_SEQUENCE_BYTES {
+                self.resume_reports.push(token.to_vec());
+            }
+            return;
+        }
         if token.starts_with(KITTY_NOTIFICATION) {
             self.notifications
                 .push((self.terminal.len(), token.to_vec()));
@@ -245,6 +257,7 @@ const MAX_FAST_TOKEN: usize = 4096;
 pub const MAX_CLIPBOARD: usize = 8 * 1024 * 1024;
 const CLIPBOARD: &[u8] = b"\x1b]52;";
 const KITTY_NOTIFICATION: &[u8] = b"\x1b]99;";
+const PROGRAM_RESUME: &[u8] = b"\x1b]7577;";
 const ENQ: u8 = 0x05;
 const ESC: u8 = 0x1b;
 
@@ -1208,6 +1221,23 @@ mod tests {
             assert!(batch.display.is_empty());
             assert!(batch.queries.is_empty());
         }
+    }
+
+    #[test]
+    fn program_resume_reports_reach_only_the_holder() {
+        let report = b"\x1b]7577;pid=1:time=2:clear=1:mac=00\x1b\\";
+        let batch = split(&[&b"a"[..], report, b"b"].concat());
+        assert_eq!(batch.terminal, b"ab");
+        assert_eq!(batch.display, b"ab");
+        assert_eq!(batch.resume_reports, [report.to_vec()]);
+        // Cut into pieces, too.
+        let mut stream = DisplayStream::default();
+        let mut batch = Batch::default();
+        for byte in report {
+            stream.feed_into(&[*byte], &mut batch);
+        }
+        assert_eq!(batch.resume_reports, [report.to_vec()]);
+        assert!(batch.display.is_empty());
     }
 
     #[test]

@@ -5,8 +5,8 @@ import Foundation
 /// `-screen terminal-fit:<id>`, `-screen macs` or `-screen new-session`
 /// (the inbox with New Session open) opens that screen against
 /// the Demo Mac. A run with `-screen` uses only the Demo Mac and connects
-/// nowhere else. `-demoDropAfter <seconds>` makes the Demo Mac drop each
-/// connection that long after it opened, to show reconnecting.
+/// nowhere else. `-demoDropAfter <seconds>` makes the Demo Mac drop its
+/// first connection that long after it opened, to show reconnecting.
 /// `-demoLongConversation YES` seeds 200 entries for Pi.
 /// `-demoTurnSeconds <seconds>` sets the duration of an agent turn.
 /// `-demoIncremental YES` adds tool calls separately during a turn.

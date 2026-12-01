@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import Synchronization
 
 /// A Mac that lives in the app: a few agents in every state, which answer
 /// what you type. For the demo, previews, screenshots and the app's tests.
@@ -15,9 +16,12 @@ public struct DemoMac: MacConnector {
 
     /// How long a demo agent works on a turn.
     public let turnDuration: Duration
-    /// When set, each connection drops this long after it opened, as a lost
-    /// network would (to show reconnecting).
+    /// When set, the first connection drops this long after it opened, as a
+    /// lost network would (to show reconnecting). Only the first: each
+    /// connection starts from the demo's seeded state, so a later drop would
+    /// lose what was sent since, where a real Mac keeps its sessions.
     public let dropsAfter: Duration?
+    private let firstConnection = FirstConnection()
 
     public let longConversation: Bool
     public let incremental: Bool
@@ -31,13 +35,26 @@ public struct DemoMac: MacConnector {
 
     public func connect(to endpoint: MacEndpoint) async throws -> any MacConnection {
         let connection = DemoMacConnection(endpoint: endpoint, turnDuration: turnDuration, longConversation: longConversation, incremental: incremental)
-        if let dropsAfter {
+        if let dropsAfter, firstConnection.take() {
             Task { [weak connection] in
                 try? await Task.sleep(for: dropsAfter)
                 await connection?.drop(reason: "The Demo Mac dropped the connection.")
             }
         }
         return connection
+    }
+}
+
+/// Whether a connection is a Demo Mac's first.
+private final class FirstConnection: Sendable {
+    private let pending = Mutex(true)
+
+    /// True the first time only.
+    func take() -> Bool {
+        pending.withLock { pending in
+            defer { pending = false }
+            return pending
+        }
     }
 }
 

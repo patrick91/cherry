@@ -1,4 +1,5 @@
 import CherryMobileKit
+import QuickLook
 import SwiftUI
 
 /// An agent's conversation, read from its own session on the Mac (`cherry
@@ -21,23 +22,39 @@ struct ConversationView: View {
     /// Goes up each time a reply is sent: the list goes to its end, and the
     /// conversation is read again soon.
     let endRequests: Int
+    /// Replies on their way: each goes once the conversation shows a new
+    /// message of yours after it was sent.
+    @Binding var pending: [PendingReply]
+    /// The space the floating composer takes over the list's end.
+    var bottomInset: CGFloat = 0
     let answer: @MainActor ([MobileKey]) async -> Void
     let showScreen: () -> Void
 
     @State private var conversation = Conversation()
     @State private var problem: MacConnectionError?
     @State private var loaded = false
+    /// A picture or PDF of the conversation open in Quick Look.
+    @State private var previewURL: URL?
 
     /// Entries a first read asks for.
     private static let limit = 150
 
     var body: some View {
         ConversationList(
-            items: ConversationItem.items(of: conversation, question: question, working: loaded ? working : nil),
+            items: ConversationItem.items(of: conversation, pending: pending, question: question, working: loaded ? working : nil, directory: project),
             project: project,
             endRequests: endRequests,
+            bottomInset: bottomInset,
+            files: SharedFileAccess(
+                scope: key.macID.uuidString + "/" + key.sessionID,
+                load: { [model, key] path in try await model.file(of: key, path: path) },
+                open: { previewURL = $0 }
+            ),
             answer: answer
         )
+        .onChange(of: pending.map(\.id)) { reconcilePending() }
+        .onChange(of: conversation) { reconcilePending() }
+        .quickLookPreview($previewURL)
         .overlay { emptyState }
         .overlay(alignment: .bottom) {
             if let note = reconnecting ?? (loaded && (!conversation.entries.isEmpty || question != nil) ? problem?.localizedDescription : nil) {
@@ -46,6 +63,7 @@ struct ConversationView: View {
                     .padding(10)
                     .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
                     .padding()
+                    .padding(.bottom, bottomInset)
             }
         }
         // Again on a new connection (the Mac reconnected).
@@ -59,6 +77,22 @@ struct ConversationView: View {
             guard !Task.isCancelled else { return }
             await load()
         }
+    }
+
+    /// Notes which of your messages a new reply comes after, and drops a
+    /// reply once a message of yours that came after it shows: the oldest
+    /// reply goes first, one for each such message.
+    private func reconcilePending() {
+        guard loaded else { return }
+        let mine = conversation.entries.filter { $0.kind == .user }.map(\.id)
+        let known = Set(mine)
+        for index in pending.indices where pending[index].baseline == nil {
+            pending[index].baseline = known
+        }
+        guard let first = pending.first, let baseline = first.baseline else { return }
+        let arrived = mine.filter { !baseline.contains($0) }.count
+        guard arrived > 0 else { return }
+        pending.removeFirst(min(arrived, pending.count))
     }
 
     /// None under a question, which shows still.
@@ -192,20 +226,30 @@ struct QuestionCard: View {
 /// print.
 struct MessageView: View {
     let entry: TranscriptEntry
+    /// How to read the session's files from the Mac: a picture you sent
+    /// that this phone no longer keeps comes from there.
+    var files: SharedFileAccess?
 
     var body: some View {
         switch entry.kind {
         case .user:
-            HStack {
-                Spacer(minLength: 44)
-                Text(entry.text ?? "")
-                    .font(.subheadline)
-                    .lineSpacing(2)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+            let message = Attachments.split(entry.text ?? "")
+            VStack(alignment: .trailing, spacing: 6) {
+                ForEach(Array(message.files.enumerated()), id: \.offset) { _, path in
+                    if let image = SentImages.image(atMacPath: path) {
+                        SentImage(image: image)
+                    } else if let files, AttachedFiles.isImage(path) || SharedFiles.isPDF(path) {
+                        SharedFilePreview(path: path, access: files)
+                    } else {
+                        AttachedFiles(paths: [path])
+                    }
+                }
+                if !message.text.isEmpty {
+                    UserBubble(text: message.text)
+                }
             }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+            .padding(.leading, 44)
         case .assistant:
             MarkdownView(entry.text ?? "")
         case .note:
@@ -217,6 +261,70 @@ struct MessageView: View {
         case .tool, .toolResult, .unknown:
             EmptyView()
         }
+    }
+}
+
+extension MessageView {
+    /// What Copy puts on the pasteboard: your message without the paths of
+    /// its files (unless it is only those), the agent's as it wrote it.
+    static func copiedText(of entry: TranscriptEntry) -> String? {
+        guard let text = entry.text, !text.isEmpty else { return nil }
+        switch entry.kind {
+        case .user:
+            let split = Attachments.split(text)
+            return split.text.isEmpty ? text : split.text
+        case .assistant, .note:
+            return text
+        case .tool, .toolResult, .unknown:
+            return nil
+        }
+    }
+}
+
+/// Your message's text in its bubble.
+struct UserBubble: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.body)
+            .lineSpacing(2)
+            .textSelection(.enabled)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 16))
+    }
+}
+
+/// A reply on its way to the agent, in your bubble with its attachments,
+/// and "Sending" under it, until the conversation shows it (Duck's
+/// `PendingMessageView`).
+struct PendingReplyView: View {
+    let reply: PendingReply
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            ForEach(reply.attachments) { attachment in
+                if let image = SentImages.image(attachment.data) {
+                    SentImage(image: image)
+                } else {
+                    AttachedFiles(paths: [attachment.name])
+                }
+            }
+            if !reply.text.isEmpty {
+                UserBubble(text: reply.text)
+            }
+            Text("\(Image(systemName: "clock")) Sending")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .accessibilityLabel("Sending")
+        }
+        .opacity(0.75)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .padding(.leading, 44)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("pending-reply")
     }
 }
 
@@ -239,7 +347,7 @@ struct MarkdownView: View {
                     Text(Self.inline(text))
                 case .heading(let level, let text):
                     Text(Self.inline(text))
-                        .font(level <= 2 ? .headline : .subheadline.weight(.semibold))
+                        .font(level <= 2 ? .title3.weight(.semibold) : .body.weight(.semibold))
                         .padding(.top, 4)
                 case .list(let ordered, let items):
                     VStack(alignment: .leading, spacing: 8) {
@@ -256,7 +364,7 @@ struct MarkdownView: View {
                 case .code(_, let text):
                     ScrollView(.horizontal, showsIndicators: false) {
                         Text(text)
-                            .font(.caption.monospaced())
+                            .font(.footnote.monospaced())
                             .padding(10)
                     }
                     .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 8))
@@ -274,7 +382,8 @@ struct MarkdownView: View {
                 }
             }
         }
-        .font(.subheadline)
+        // A message's text is the body's, as in Duck's chat (`Font.message`).
+        .font(.body)
         .lineSpacing(3)
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -282,7 +391,12 @@ struct MarkdownView: View {
 
     static func inline(_ text: String) -> AttributedString {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        let parsed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        var parsed = (try? AttributedString(markdown: text, options: options)) ?? AttributedString(text)
+        // A link is underlined as well as tinted, so it reads as one in
+        // either appearance (Duck's `underlineLinks`).
+        for run in parsed.runs where run.link != nil {
+            parsed[run.range].underlineStyle = .single
+        }
         var styled = AttributedString()
         for run in parsed.runs {
             guard run.inlinePresentationIntent?.contains(.code) == true else {
@@ -293,7 +407,7 @@ struct MarkdownView: View {
             // A narrow space in the text's font each side keeps the tint
             // off the letters, and a line never breaks at it.
             var code = AttributedString(parsed[run.range])
-            code.font = .system(.footnote, design: .monospaced)
+            code.font = .system(.callout, design: .monospaced)
             var padded = AttributedString("\u{202F}") + code + AttributedString("\u{202F}")
             padded.backgroundColor = Color(.tertiarySystemFill)
             styled.append(padded)

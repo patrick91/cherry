@@ -219,6 +219,19 @@ actor SSHMacConnection: MacConnection {
         }
     }
 
+    func create(_ session: NewSession) async throws -> MobileSession {
+        let reply = try await request(.create(NewSessionLaunch(session)))
+        switch reply {
+        case .created(let info):
+            sessionsByID[info.id] = info
+            return SessionMapping.session(info, macID: endpoint.id)
+        case .error(HostWire.ErrorCode.notAllowed, _):
+            throw MacConnectionError.createUnsupported
+        default:
+            throw unexpected(reply)
+        }
+    }
+
     nonisolated func events() -> AsyncStream<MacEvent> {
         let (stream, continuation) = AsyncStream<MacEvent>.makeStream()
         let id = UUID()
@@ -249,6 +262,53 @@ actor SSHMacConnection: MacConnection {
         } catch {
             throw MacConnectionError.failed("The Mac's cherry answered something this app can't read.")
         }
+    }
+
+    func upload(_ data: Data, name: String) async throws -> String {
+        if let closedReason { throw MacConnectionError.unreachable(closedReason) }
+        let words = [cherryPath, "host", "upload", Attachments.uploadName(name)]
+        let result: SSHCommandResult
+        do {
+            // About 1 MB a second over a slow link, and never under a minute.
+            result = try await ssh.run(ShellQuote.command(words), input: data, timeout: .seconds(60 + data.count / 1_000_000))
+        } catch let failure as SSHConnection.Failure {
+            throw Self.error(for: failure)
+        }
+        guard result.status == 0 else {
+            let stderr = result.stderrText
+            // An older cherry, or an older gateway refusing the command.
+            if stderr.contains("unrecognized subcommand") || stderr.contains("runs only cherry host control, attach and transcript") {
+                throw MacConnectionError.uploadUnsupported
+            }
+            throw MacConnectionError.failed(stderr.isEmpty ? "The Mac couldn't keep the file." : stderr)
+        }
+        struct Answer: Decodable { let path: String }
+        guard let answer = try? JSONDecoder().decode(Answer.self, from: result.stdout) else {
+            throw MacConnectionError.failed("The Mac's cherry answered something this app can't read.")
+        }
+        return answer.path
+    }
+
+    func file(of sessionID: String, path: String) async throws -> Data {
+        if let closedReason { throw MacConnectionError.unreachable(closedReason) }
+        var words = [cherryPath, "host", "file", sessionID, path]
+        if let hostID { words += ["--expected-host-id", hostID] }
+        let result: SSHCommandResult
+        do {
+            // It reads the agent's conversation first; files are at most 32 MiB.
+            result = try await ssh.run(ShellQuote.command(words), timeout: .seconds(90))
+        } catch let failure as SSHConnection.Failure {
+            throw Self.error(for: failure)
+        }
+        guard result.status == 0 else {
+            let stderr = result.stderrText
+            // An older cherry, or an older gateway refusing the command.
+            if stderr.contains("unrecognized subcommand") || (stderr.contains("it runs only cherry host") && !stderr.contains(" file")) {
+                throw MacConnectionError.fileUnsupported
+            }
+            throw MacConnectionError.failed(stderr.isEmpty ? "The Mac couldn't read the file." : stderr)
+        }
+        return result.stdout
     }
 
     /// Why `cherry host transcript` failed, from its standard error.

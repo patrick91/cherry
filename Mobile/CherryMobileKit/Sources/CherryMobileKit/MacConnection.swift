@@ -8,7 +8,7 @@ public protocol MacConnector: Sendable {
 
 /// One Mac's host, over one connection. It lists and reads without
 /// changing anything there (`cherry control --no-start`), types into
-/// sessions, and attaches terminals.
+/// sessions, starts new ones when asked, and attaches terminals.
 public protocol MacConnection: AnyObject, Sendable {
     /// The Mac connected to, its `hostKeyFingerprint` the key it presented:
     /// on a first connect (none pinned) the app shows it and saves it.
@@ -23,6 +23,20 @@ public protocol MacConnection: AnyObject, Sendable {
 
     /// Types `keys` into the session through the host, as one input.
     func send(_ keys: [MobileKey], to sessionID: String) async throws
+
+    /// Starts a session on the Mac, an agent or a shell in a folder, as a
+    /// new tab there would, and returns it as the inbox lists it.
+    func create(_ session: NewSession) async throws -> MobileSession
+
+    /// Keeps `data` on the Mac (`cherry host upload`), in its user's cache,
+    /// as a file of about `name` (`Attachments.uploadName`), and returns its
+    /// path there.
+    func upload(_ data: Data, name: String) async throws -> String
+
+    /// A picture or PDF the session's agent named (`SharedFiles`), or one
+    /// of this user's uploads, read from the Mac (`cherry host file`), which
+    /// hands over no other file.
+    func file(of sessionID: String, path: String) async throws -> Data
 
     /// What the connection reports by itself, until it ends.
     func events() -> AsyncStream<MacEvent>

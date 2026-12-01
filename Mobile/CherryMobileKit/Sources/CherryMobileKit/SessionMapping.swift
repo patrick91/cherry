@@ -10,6 +10,8 @@ enum SessionMapping {
         static let agent = "cherry.agent"
         static let command = "cherry.command"
         static let project = "cherry.project"
+        /// The Create request (lowercased UUID) that started the session.
+        static let launch = "cherry.launch"
     }
 
     static func session(_ info: HostWireSession, macID: UUID, attentionSince: Date? = nil) -> MobileSession {

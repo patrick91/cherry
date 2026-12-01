@@ -251,6 +251,12 @@ public enum MacConnectionError: Error, Hashable, Sendable, LocalizedError {
     case sessionGone(String)
     /// The Mac's `cherry` predates `cherry host transcript`.
     case transcriptUnsupported
+    /// The Mac's `cherry` gateway predates starting sessions from a phone.
+    case createUnsupported
+    /// The Mac's `cherry` predates `cherry host upload`.
+    case uploadUnsupported
+    /// The Mac's `cherry` predates `cherry host file`.
+    case fileUnsupported
     /// The session runs no agent whose conversation the Mac can read.
     case noConversation
     case failed(String)
@@ -266,6 +272,9 @@ public enum MacConnectionError: Error, Hashable, Sendable, LocalizedError {
         case .protocolMismatch(let why): "This app and the Mac's Cherry don't speak the same version: \(why)"
         case .sessionGone(let id): "The session \(id) has ended."
         case .transcriptUnsupported: "The Mac's Cherry can't read agent conversations yet. Update Cherry there."
+        case .createUnsupported: "The Mac's Cherry can't start sessions from an iPhone yet. Update Cherry there."
+        case .uploadUnsupported: "The Mac's Cherry can't take attachments yet. Update Cherry there."
+        case .fileUnsupported: "The Mac's Cherry can't show the agent's pictures yet. Update Cherry there."
         case .noConversation: "No Claude Code, Codex, Pi or Amp conversation found in this session."
         case .failed(let why): why
         }

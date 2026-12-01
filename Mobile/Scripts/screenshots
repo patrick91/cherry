@@ -53,7 +53,8 @@ shoot() {
     file=$1
     screen=$2
     settle=$3
-    xcrun simctl launch --terminate-running-process "$udid" "$bundle" -screen "$screen" >/dev/null
+    shift 3
+    xcrun simctl launch --terminate-running-process "$udid" "$bundle" -screen "$screen" "$@" >/dev/null
     sleep "$settle"
     xcrun simctl io "$udid" screenshot --type=png "$out/$file.png" >/dev/null 2>&1
     echo "$out/$file.png"
@@ -65,3 +66,5 @@ shoot 3-session-result session:demo-pi 4
 shoot 4-terminal-keep-mac-size terminal:demo-codex 6
 shoot 5-terminal-fit-to-phone terminal-fit:demo-claude 6
 shoot 6-macs macs 4
+shoot 7-new-session new-session 4
+shoot 8-session-attachment session:demo-pi 4 -demoAttachment YES

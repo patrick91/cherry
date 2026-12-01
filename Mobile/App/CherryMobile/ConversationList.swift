@@ -3,13 +3,33 @@ import CherryMobileKit
 import SwiftUI
 import UIKit
 
+/// A reply sent from the phone that the agent's conversation doesn't show
+/// yet: shown at its end, as Duck shows a message in its outbox, until the
+/// next message of yours the conversation gets (`ConversationView`).
+struct PendingReply: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+    let attachments: [PickedAttachment]
+    let sentAt = Date()
+    /// Your messages the conversation had when this was sent; the first
+    /// that comes after them is this one's. Nil until the conversation
+    /// noted them.
+    var baseline: Set<String>?
+}
+
 /// A row of an agent's conversation.
 enum ConversationItem: Equatable {
     /// Older entries were left out.
     case earlier
-    case message(TranscriptEntry)
+    /// A message, with the time above it when it comes first or after a
+    /// pause (`ConversationTimes`).
+    /// `files`: the pictures and PDFs it names (`SharedFiles`), each under
+    /// the last row that names it.
+    case message(TranscriptEntry, time: String?, files: [String] = [])
+    /// A reply on its way.
+    case pending(PendingReply)
     /// A run of tool calls between messages, named by its first.
-    case tools(id: String, [TranscriptEntry])
+    case tools(id: String, [TranscriptEntry], files: [String] = [])
     /// The menu the agent's screen asks with.
     case question(ScreenMenu)
     /// What the agent says it is working on.
@@ -20,23 +40,49 @@ enum ConversationItem: Equatable {
     var id: String {
         switch self {
         case .earlier: "earlier"
-        case .message(let entry): "entry:" + entry.id
-        case .tools(let id, _): "tools:" + id
+        case .message(let entry, _, _): "entry:" + entry.id
+        case .pending(let reply): "pending:" + reply.id.uuidString
+        case .tools(let id, _, _): "tools:" + id
         case .question(let menu): "question:" + ([menu.question ?? ""] + menu.options.map(\.label)).joined(separator: "\u{1F}")
         case .working: "working"
         }
     }
 
-    /// The rows for `conversation`, then a question or a working row. A row
-    /// whose id an earlier one has is left out (a list can't show both).
-    static func items(of conversation: Conversation, question: ScreenMenu?, working: String?) -> [ConversationItem] {
+    /// The rows for `conversation`, the replies on their way, then a
+    /// question or a working row. A row whose id an earlier one has is left
+    /// out (a list can't show both).
+    static func items(
+        of conversation: Conversation,
+        pending: [PendingReply] = [],
+        question: ScreenMenu?,
+        working: String?,
+        directory: String? = nil,
+        now: Date = .now
+    ) -> [ConversationItem] {
         var items: [ConversationItem] = conversation.moreBefore ? [.earlier] : []
-        for row in ConversationRow.rows(of: conversation.entries) {
+        let times = ConversationTimes.shown(in: conversation.entries)
+        let rows = ConversationRow.rows(of: conversation.entries)
+        // A file shows once, under the last row that names it: a tool that
+        // saved a picture, then a message that shows it, shows it there.
+        var files = rows.map { row in
             switch row {
-            case .entry(let entry): items.append(.message(entry))
-            case .tools(let tools): items.append(.tools(id: tools.first?.id ?? "", tools))
+            case .entry(let entry): SharedFiles.paths(in: [entry], directory: directory)
+            case .tools(let tools): SharedFiles.paths(in: tools, directory: directory)
             }
         }
+        var later = Set<String>()
+        for index in files.indices.reversed() {
+            files[index] = files[index].filter { later.insert($0).inserted }
+        }
+        for (row, shown) in zip(rows, files) {
+            switch row {
+            case .entry(let entry):
+                let time = times.contains(entry.id) ? entry.date.map { ConversationTimes.label($0, now: now) } : nil
+                items.append(.message(entry, time: time, files: shown))
+            case .tools(let tools): items.append(.tools(id: tools.first?.id ?? "", tools, files: shown))
+            }
+        }
+        items += pending.map(ConversationItem.pending)
         if let question {
             items.append(.question(question))
         } else if let working {
@@ -58,6 +104,10 @@ struct ConversationList: UIViewControllerRepresentable {
     let project: String?
     /// Goes up each time the list should scroll to its end: when sending.
     let endRequests: Int
+    /// The space the composer floating over the list's end takes.
+    var bottomInset: CGFloat = 0
+    /// Reads and opens the pictures and PDFs the conversation names.
+    var files: SharedFileAccess?
     let answer: @MainActor ([MobileKey]) async -> Void
 
     func makeUIViewController(context: Context) -> ConversationListController {
@@ -66,7 +116,9 @@ struct ConversationList: UIViewControllerRepresentable {
 
     func updateUIViewController(_ controller: ConversationListController, context: Context) {
         controller.project = project
+        controller.files = files
         controller.answer = answer
+        controller.bottomInset = bottomInset
         controller.show(items)
         controller.scrollToEnd(onRequest: endRequests)
     }
@@ -78,6 +130,7 @@ struct ConversationList: UIViewControllerRepresentable {
 /// up: ChatLayout keeps the rows on screen still through updates.
 final class ConversationListController: UIViewController {
     var project: String?
+    var files: SharedFileAccess?
     var answer: @MainActor ([MobileKey]) async -> Void
 
     private let layout = CollectionViewChatLayout()
@@ -112,6 +165,15 @@ final class ConversationListController: UIViewController {
     /// The height at the last layout. SwiftUI makes room for the keyboard
     /// by resizing the list.
     private var lastHeight: CGFloat = 0
+
+    /// The space the composer takes over the end of the list, which runs
+    /// behind it: the last row rests above it (patrick91/duck's chat).
+    var bottomInset: CGFloat = 0 {
+        didSet {
+            guard isViewLoaded, bottomInset != oldValue else { return }
+            applyBottomInset()
+        }
+    }
 
     private static let cellIdentifier = "row"
 
@@ -153,6 +215,17 @@ final class ConversationListController: UIViewController {
         collectionView.addGestureRecognizer(tap)
 
         view = collectionView
+        applyBottomInset()
+    }
+
+    /// Makes room for the composer at the end. The end moves with it when
+    /// it's on screen, as it does with the keyboard.
+    private func applyBottomInset() {
+        collectionView.contentInset.bottom = bottomInset
+        collectionView.verticalScrollIndicatorInsets.bottom = bottomInset
+        if followsEnd, !items.isEmpty {
+            moveToEnd(animated: false)
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -209,6 +282,7 @@ final class ConversationListController: UIViewController {
         let row = ConversationRowView(
             item: item,
             project: project,
+            files: files,
             openGroups: openGroups,
             expandedTools: expandedTools,
             showAll: { [weak self] id in self?.showAllTools(inRow: id) },
@@ -345,6 +419,7 @@ private final class ConversationCell: UICollectionViewCell {
 private struct ConversationRowView: View {
     let item: ConversationItem
     let project: String?
+    let files: SharedFileAccess?
     let openGroups: Set<String>
     let expandedTools: Set<String>
     let showAll: (String) -> Void
@@ -358,17 +433,44 @@ private struct ConversationRowView: View {
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .frame(maxWidth: .infinity)
-        case .message(let entry):
-            MessageView(entry: entry)
-        case .tools(_, let tools):
-            ToolGroupView(
-                tools: tools,
-                project: project,
-                showsAll: openGroups.contains(item.id),
-                expanded: expandedTools,
-                showAll: { showAll(item.id) },
-                toggle: { toggle($0, item.id) }
-            )
+        case .message(let entry, let time, let paths):
+            VStack(spacing: 10) {
+                if let time {
+                    Text(time)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 6)
+                        .accessibilityIdentifier("message-time")
+                }
+                MessageView(entry: entry, files: files)
+                    .contextMenu {
+                        if let text = MessageView.copiedText(of: entry) {
+                            Button("Copy", systemImage: "doc.on.doc") {
+                                UIPasteboard.general.string = text
+                            }
+                            .accessibilityIdentifier("copy-message")
+                        }
+                    }
+                if !paths.isEmpty, let files {
+                    SharedFilesView(paths: paths, access: files)
+                }
+            }
+        case .pending(let reply):
+            PendingReplyView(reply: reply)
+        case .tools(_, let tools, let paths):
+            VStack(spacing: 10) {
+                ToolGroupView(
+                    tools: tools,
+                    project: project,
+                    showsAll: openGroups.contains(item.id),
+                    expanded: expandedTools,
+                    showAll: { showAll(item.id) },
+                    toggle: { toggle($0, item.id) }
+                )
+                if !paths.isEmpty, let files {
+                    SharedFilesView(paths: paths, access: files)
+                }
+            }
         case .question(let menu):
             QuestionCard(menu: menu, answer: answer)
         case .working(let detail):

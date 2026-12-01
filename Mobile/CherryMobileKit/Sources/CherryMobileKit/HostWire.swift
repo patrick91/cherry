@@ -24,6 +24,8 @@ enum HostWire {
         static let versionMismatch = "version_mismatch"
         static let unknownSession = "unknown_session"
         static let notRunning = "not_running"
+        /// The gateway of a Mac whose Cherry predates the phone's request.
+        static let notAllowed = "not_allowed"
     }
 
     static let jsonMarker = UInt8(ascii: "{")
@@ -98,6 +100,7 @@ enum HostWireMessage: Equatable, Sendable {
     /// `maxLines`: only the last this many lines; nil for all.
     case screen(id: String, scrollback: Bool, maxLines: Int?)
     case sendInput(id: String, data: Data)
+    case create(NewSessionLaunch)
 
     var op: String {
         switch self {
@@ -106,6 +109,7 @@ enum HostWireMessage: Equatable, Sendable {
         case .ping: "ping"
         case .screen: "screen"
         case .sendInput: "send_input"
+        case .create: "create"
         }
     }
 }
@@ -117,6 +121,8 @@ struct HostWireRequest: Encodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case op, req, id, data, scrollback
         case maxLines = "max_lines"
+        case requestID = "request_id"
+        case name, cwd, command, env, cols, rows, owner, tags
     }
 
     func encode(to encoder: Encoder) throws {
@@ -134,6 +140,16 @@ struct HostWireRequest: Encodable, Equatable, Sendable {
             try container.encode(id, forKey: .id)
             // Standard padded base64, as the host decodes it.
             try container.encode(data.base64EncodedString(), forKey: .data)
+        case .create(let launch):
+            try container.encode(launch.requestID, forKey: .requestID)
+            try container.encode(launch.name, forKey: .name)
+            try container.encode(launch.cwd, forKey: .cwd)
+            try container.encode(launch.command, forKey: .command)
+            try container.encode([String: String](), forKey: .env)
+            try container.encode(UInt16(clamping: launch.cols), forKey: .cols)
+            try container.encode(UInt16(clamping: launch.rows), forKey: .rows)
+            try container.encode(launch.owner, forKey: .owner)
+            try container.encode(launch.tags, forKey: .tags)
         }
     }
 }
@@ -396,6 +412,8 @@ enum HostWireReply: Equatable, Sendable {
     case error(code: String, message: String)
     case event(HostWireEvent)
     case screenText(HostWireScreenText)
+    /// The answer to `create`: the new session.
+    case created(HostWireSession)
     /// Attachment traffic (binary frames) or a type this version does not
     /// know.
     case other(type: String)
@@ -427,7 +445,7 @@ struct HostWireResponse: Equatable, Sendable {
 
 extension HostWireResponse: Decodable {
     private enum CodingKeys: String, CodingKey {
-        case type, req, version, code, message, event
+        case type, req, version, code, message, event, session
         case hostID = "host_id"
     }
 
@@ -451,6 +469,7 @@ extension HostWireResponse: Decodable {
             )
         case "event": reply = .event(try container.decode(HostWireEvent.self, forKey: .event))
         case "screen_text": reply = .screenText(try HostWireScreenText(from: decoder))
+        case "created": reply = .created(try container.decode(HostWireSession.self, forKey: .session))
         default: reply = .other(type: type)
         }
     }

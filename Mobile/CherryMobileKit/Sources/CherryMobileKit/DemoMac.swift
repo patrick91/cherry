@@ -1,4 +1,6 @@
+import CoreGraphics
 import Foundation
+import ImageIO
 
 /// A Mac that lives in the app: a few agents in every state, which answer
 /// what you type. For the demo, previews, screenshots and the app's tests.
@@ -57,6 +59,7 @@ public actor DemoMacConnection: MacConnection {
     /// The tool each agent waits to run until it is approved.
     private var toolsAwaitingApproval = ["demo-claude": "c5"]
     private var nextEntry = 0
+    private var nextSession = 0
 
     init(endpoint: MacEndpoint, turnDuration: Duration, longConversation: Bool = false, incremental: Bool = false) {
         self.incremental = incremental
@@ -183,6 +186,92 @@ public actor DemoMacConnection: MacConnection {
             }
         }
         broadcast(.screenChanged(sessionID: sessionID))
+    }
+
+    /// Keeps nothing: the path a Mac would answer.
+    public func upload(_ data: Data, name: String) async throws -> String {
+        try checkConnected()
+        return "/Users/demo/Library/Caches/cherry-host/uploads/\(UUID().uuidString.lowercased())/\(Attachments.uploadName(name))"
+    }
+
+    /// A picture or PDF the session's conversation names, drawn here: a
+    /// Mac hands over only those (`cherry host file`).
+    public func file(of sessionID: String, path: String) async throws -> Data {
+        try checkConnected()
+        guard let session = sessions.first(where: { $0.id == sessionID }) else {
+            throw MacConnectionError.sessionGone(sessionID)
+        }
+        let named = (conversations[sessionID] ?? []).contains {
+            SharedFiles.paths(in: [$0], directory: session.directory).contains(path)
+        }
+        guard named, let data = Self.drawn(pdf: SharedFiles.isPDF(path)) else {
+            throw MacConnectionError.failed("the session's conversation does not name \(path)")
+        }
+        return data
+    }
+
+    /// A chart of bars, as a PNG or a one-page PDF.
+    static func drawn(pdf: Bool) -> Data? {
+        let size = CGSize(width: 960, height: 600)
+        let draw = { (context: CGContext) in
+            context.setFillColor(CGColor(red: 0.98, green: 0.97, blue: 0.95, alpha: 1))
+            context.fill(CGRect(origin: .zero, size: size))
+            let bars: [CGFloat] = [0.35, 0.6, 0.45, 0.8, 0.7, 0.92]
+            for (index, value) in bars.enumerated() {
+                let rect = CGRect(x: 80 + CGFloat(index) * 140, y: 70, width: 96, height: 460 * value)
+                context.setFillColor(CGColor(red: 0.85, green: 0.15 + 0.08 * CGFloat(index), blue: 0.3, alpha: 1))
+                context.fill(rect)
+            }
+            context.setFillColor(CGColor(gray: 0.3, alpha: 1))
+            context.fill(CGRect(x: 60, y: 60, width: size.width - 120, height: 4))
+        }
+        let data = NSMutableData()
+        if pdf {
+            var box = CGRect(origin: .zero, size: size)
+            guard let consumer = CGDataConsumer(data: data as CFMutableData),
+                  let context = CGContext(consumer: consumer, mediaBox: &box, nil) else { return nil }
+            context.beginPDFPage(nil)
+            draw(context)
+            context.endPDFPage()
+            context.closePDF()
+            return data as Data
+        }
+        guard let context = CGContext(
+            data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        draw(context)
+        guard let image = context.makeImage(),
+              let destination = CGImageDestinationCreateWithData(data as CFMutableData, "public.png" as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination) ? data as Data : nil
+    }
+
+    /// Starts the agent or shell, and an agent's first message as a turn.
+    public func create(_ session: NewSession) async throws -> MobileSession {
+        try checkConnected()
+        let launch = NewSessionLaunch(session)
+        nextSession += 1
+        let id = "demo-new-\(nextSession)"
+        let program = session.program
+        let new = MobileSession(
+            id: id, macID: endpoint.id, title: launch.name,
+            directory: launch.cwd, project: launch.tags[SessionMapping.Tag.project],
+            kind: program == .terminal ? .terminal : .agent(program.rawValue),
+            attention: program == .terminal ? .unknown : .idle,
+            size: session.size, changedAt: Date()
+        )
+        sessions.insert(new, at: 0)
+        screens[id] = program == .terminal ? ["\(DisplayPath.abbreviatingHome(launch.cwd)) ❯ "] : ["\(program.name) in the demo", ""]
+        if program != .terminal { conversations[id] = [] }
+        let message = program.takesFirstMessage ? session.message.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        if !message.isEmpty {
+            record(TranscriptEntry(id: entryID(), kind: .user, text: message), in: id)
+            screens[id, default: []] += ["› \(message)", "", "✻ Thinking… (esc to interrupt)"]
+            startTurn(at: 0, answer: "⏺ (\(program.rawValue) in the demo) Done: \(message)")
+        }
+        broadcast(.sessionsChanged)
+        return sessions[0]
     }
 
     public nonisolated func events() -> AsyncStream<MacEvent> {
@@ -478,6 +567,14 @@ public actor DemoMacConnection: MacConnection {
             - **Left alone:** `inbox.md`, which links to itself on purpose.
 
             **One thing to decide:** `archive/` still has 41 notes nothing links to. Say so and I'll move them to `archive/old/`.
+            """),
+            TranscriptEntry(id: "p5", kind: .tool, name: "bash", summary: "python3 plot_links.py --out links-by-week.png", result: "Saved links-by-week.png", status: .ok),
+            TranscriptEntry(id: "p6", kind: .assistant, text: """
+            Here's how many links broke each week, and the full report:
+
+            ![Links by week](links-by-week.png)
+
+            `~/notes/link-report.pdf`
             """),
         ],
     ]

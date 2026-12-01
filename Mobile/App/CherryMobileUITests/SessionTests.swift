@@ -59,6 +59,41 @@ final class SessionTests: XCTestCase {
 
     func testOpeningShowsEnd() { launch(); visible(message(ending)) }
 
+    func testAReplyWithAPictureShowsSendingThenItsFile() {
+        launch(["-demoAttachment", "YES", "-demoTurnSeconds", "6"])
+        XCTAssertTrue(app.descendants(matching: .any)["picked-attachment"].firstMatch.waitForExistence(timeout: 4))
+        reply("What's in this?")
+        // The demo Mac keeps the file at once, so Sending lasts about half a
+        // second; the conversation then has it: the bubble, its file, and
+        // no Sending.
+        XCTAssertTrue(message("What's in this?").waitForExistence(timeout: 5))
+        // This phone sent the picture, so it shows, not its name.
+        XCTAssertTrue(app.descendants(matching: .any)["sent-image"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.descendants(matching: .any)["attached-files"].firstMatch.exists)
+        wait("exists == false", on: app.descendants(matching: .any)["pending-reply"].firstMatch, timeout: 5)
+        XCTAssertFalse(app.descendants(matching: .any)["picked-attachment"].firstMatch.exists)
+    }
+
+    func testPicturesAndAPDFTheAgentNamedShowAndOpen() {
+        app = XCUIApplication()
+        // The seeded conversation, whose last message shows a chart and a PDF.
+        app.launchArguments = ["-screen", "session:demo-pi"]
+        app.launch()
+        let shared = app.buttons.matching(identifier: "shared-file")
+        XCTAssertTrue(shared.firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(shared.count, 2)
+        // The tool that saved the chart doesn't show it again.
+        XCTAssertFalse(app.descendants(matching: .any)["shared-file-unavailable"].firstMatch.exists)
+        wait("isEnabled == true", on: shared.element(boundBy: 0))
+        shared.element(boundBy: 0).tap()
+        // Quick Look opens over the conversation, and stays while the
+        // conversation is read again (it is the conversation's, not a row's).
+        let quickLook = app.otherElements["QLPreviewControllerView"]
+        XCTAssertTrue(quickLook.waitForExistence(timeout: 5))
+        sleep(5)
+        XCTAssertTrue(quickLook.exists)
+    }
+
     func testSendSubmitsAndFollowsAnswer() {
         launch(["-demoTurnSeconds", "8"])
         reply("UI reply")

@@ -185,6 +185,14 @@ trick.
   allowing `host control` (the phone's requests only), `host attach` and
   `host transcript`. A session is a shell, so this narrows the surface, not
   what an attached user can do.
+- **Built:** the gateway relays `create` too, so the phone starts
+  sessions (New Session, Mobile/README.md), as the Mac app's own tabs:
+  owned `Cherry`, with its `cherry.*` tags, in a folder the user picks.
+  No `kill`, `remove` or `replace`.
+- **Built:** attachments (`host upload`) and the pictures and PDFs an
+  agent names (`host file`), which the gateway hands over only when they
+  are uploads or the session's agent conversation names them: the phone's
+  key reads what the agent already showed, not the Mac's files.
 - **Built:** pairing with another of the user's Macs from the Mac at hand
   (that Mac's card in Settings › Devices › Pair iPhone…): a version 2 code
   whose `via` addresses reach the listener on the Mac showing it and whose
@@ -271,9 +279,9 @@ needs instead, so the Mac app is untouched until that extraction.
 - **Push provider:** the Mac app directly (P3 option 1) or a relay?
 - **Shared core:** extract `CherryHostWire` from the Mac app before P1 so
   the frames are never copied twice, or after?
-- **Phone-only actions:** should the phone start new agents (`Create`
-  through `cherry host control`, without `--no-start`)? P0 only looks, types and
-  attaches.
+- **Phone-only actions:** the phone starts new agents and shells (New
+  Session: `create` through `cherry host control --no-start`, which the
+  gateway relays). It still never ends, removes or replaces a session.
 
 ## Prototype (P0)
 

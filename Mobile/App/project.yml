@@ -29,6 +29,11 @@ targets:
     platform: iOS
     sources:
       - path: CherryMobile
+      # The Mac app's Icon Composer icon, the same file: Xcode 26 renders it
+      # for iOS 26 and makes the images earlier iOS versions use.
+      - path: ../../Sources/Cherry/Resources/AppIcon.icon
+        type: file
+        buildPhase: resources
     dependencies:
       - package: CherryMobileKit
       - package: GhosttyKit

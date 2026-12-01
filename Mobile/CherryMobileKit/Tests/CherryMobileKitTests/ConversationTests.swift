@@ -86,10 +86,15 @@ private let nextRead = Data(#"""
     }
 
     try await connection.send([.text("1")], to: "demo-claude")
-    try await Task.sleep(for: .milliseconds(200))
-    let next = try await connection.transcript(of: "demo-claude", after: conversation.cursor, limit: 100)
-    #expect(!next.reset)
-    conversation.apply(next)
+    // Read on from the cursor until the turn's answer came (a busy CI
+    // runner can take longer than the turn).
+    let deadline = ContinuousClock.now + .seconds(5)
+    repeat {
+        try await Task.sleep(for: .milliseconds(50))
+        let next = try await connection.transcript(of: "demo-claude", after: conversation.cursor, limit: 100)
+        #expect(!next.reset)
+        conversation.apply(next)
+    } while conversation.entries.last?.kind != .assistant && ContinuousClock.now < deadline
     #expect(conversation.entries.first { $0.id == "c5" }?.status == .ok)
     #expect(conversation.entries.last?.kind == .assistant)
     #expect(conversation.entries.last?.text?.contains("16 key encoder tests passed") == true)

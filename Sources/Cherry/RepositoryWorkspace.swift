@@ -98,6 +98,9 @@ final class RepositoryWorkspace: ObservableObject {
     private var didScanForOrphans = false
     private var orphanScanTask: Task<Void, Never>?
     private var orphanScanRetry: AnyCancellable?
+    /// Follows the host's list for agents it spawned while the app was
+    /// away (`adoptHostSpawnedAgents`).
+    private var hostSpawnedAgentsWatch: AnyCancellable?
     /// When the first window of this app run opened: sessions created
     /// since belong to this run's tabs, never to a tab whose record was lost.
     private static let appRunStartedAt = Date()
@@ -625,6 +628,7 @@ final class RepositoryWorkspace: ObservableObject {
         }
         restoreSavedTabsIfNeeded()
         scanForOrphanedSessions()
+        watchHostSpawnedAgents()
         // Sessions of saved tabs that an earlier run could not end before
         // it quit (once per run).
         if let stateStore, let localSessions = backendPolicy.localSessions {
@@ -847,6 +851,76 @@ final class RepositoryWorkspace: ObservableObject {
                     self?.scanForOrphanedSessions()
                 }
             }
+    }
+
+    /// A device's host spawns agents for its tabs' agents while this app is
+    /// away (`cherry spawn agent`, docs/specs/agent-control-in-host.md,
+    /// phase 5): tagged `cherry.spawned-by` `host`, with the window and
+    /// project of the agent that asked and that agent's tab as
+    /// `cherry.parent`. The window they name shows them, nested under that
+    /// agent, as soon as its hosting lists them; their tasks stay the
+    /// host's. Device windows run no orphan scan, which compares creation
+    /// times with this Mac's clock: these are told by their tag alone.
+    private func watchHostSpawnedAgents() {
+        guard hostSpawnedAgentsWatch == nil,
+              let hosting = backendPolicy.localSessions,
+              !hosting.profile.isThisMac
+        else { return }
+        hostSpawnedAgentsWatch = hosting.control.$sessions
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] sessions in
+                MainActor.assumeIsolated {
+                    self?.adoptHostSpawnedAgents(sessions, hosting: hosting)
+                }
+            }
+    }
+
+    private func adoptHostSpawnedAgents(_ sessions: [HostedSessionInfo], hosting: PersistentLocalSessions) {
+        guard !isTearingDown, !workspace.isTornDown, !isAwaitingInitialRestore,
+              let hostID = hosting.control.hostID
+        else { return }
+        let spawned = sessions.filter { info in
+            guard info.tags[PersistentSessionTag.spawnedBy] == "host",
+                  info.state == .running,
+                  let tabID = PersistentLocalSessions.tabID(of: info, owner: hosting.owner),
+                  PersistentLocalSessions.windowID(of: info) == windowID,
+                  let project = OrphanedSessionCriteria.projectRoot(of: info),
+                  names(project),
+                  hosting.owningTab(of: info.id) == nil,
+                  !hosting.isEnding(info.id),
+                  !hosting.hasOpenTab(withID: tabID),
+                  !OpenHostedTabs.shared.hasOpenTab(withID: tabID),
+                  !workspace.sessions.contains(where: { $0.id == tabID })
+            else { return false }
+            return true
+        }
+        guard !spawned.isEmpty else { return }
+        let listing = hosting.listing(of: HostedSessionList(hostID: hostID, sessions: spawned))
+        let records = spawned.map { info in
+            var record = OrphanedSessionCriteria.record(
+                for: info,
+                tabID: PersistentLocalSessions.tabID(of: info, owner: hosting.owner)!,
+                hostID: hostID,
+                host: hosting.profile.host
+            )
+            record.parentAgentID = info.tags[PersistentSessionTag.parent].flatMap(UUID.init(uuidString:))
+            return record
+        }
+        let tabs = zip(spawned, records).map { info, record in
+            workspace.makeRestoredPersistentSession(
+                PersistentSessionLaunch(attachment: listing.attachment(info), info: info),
+                record: record,
+                hosting: hosting,
+                deferringLaunch: true
+            )
+        }
+        SessionLog.notice("\(tabs.count) agent(s) the host spawned came back as tabs of \(workspaceRoot)")
+        applyRestoreStep(
+            asked: [],
+            result: WorkspaceRestoreResult(sessions: tabs),
+            layout: WorktreeStateRecord(root: workspaceRoot, sessions: records),
+            step: .orphans
+        )
     }
 
     private func adoptOrphanedSessions(

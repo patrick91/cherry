@@ -117,6 +117,12 @@ enum PersistentSessionTag {
     /// its own (`OrphanedSessionCriteria.windowID`). Never rewritten: a
     /// session shown in another window later keeps it.
     static let window = "cherry.window"
+    /// The tab of the agent that spawned this one through its host while no
+    /// app served its agents (`cherry spawn agent`, uppercase).
+    static let parent = "cherry.parent"
+    /// `host` on a session a device's host started itself
+    /// (docs/specs/agent-control-in-host.md, phase 4).
+    static let spawnedBy = "cherry.spawned-by"
     /// Each value is cut to this many bytes, far inside the host's 16 KiB.
     static let maxValueBytes = 1_024
 }

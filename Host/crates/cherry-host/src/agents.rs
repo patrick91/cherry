@@ -10,6 +10,7 @@
 //! app serves it, an agent is told at once that Cherry on that Mac is not
 //! connected, instead of finding no listener.
 use crate::{
+    agent_commands,
     daemon::{self, log, Host},
     outbox::Outbox,
     processes,
@@ -112,7 +113,7 @@ fn not_connected(machine: &str) -> String {
     error_line(
         "cherry_unreachable",
         &format!(
-            "Cherry on {machine} is not connected to this Mac. Its tabs here keep running; ask again once Cherry on {machine} reconnects."
+            "Cherry on {machine} is not connected to this Mac. Its tabs here keep running, and cherry ls, show, read, wait, send and keys still work for them; ask again once Cherry on {machine} reconnects."
         ),
     )
 }
@@ -485,23 +486,24 @@ impl AgentSockets {
     }
 
     /// Sends one request to the connection serving `directory`, and waits
-    /// for its answer; the line to write to the agent.
+    /// for its answer; the line to write to the agent. Without one, the
+    /// binding's owner and Mac, for the host to answer.
     fn relay(
         &self,
         directory: &str,
         socket: &Path,
         session: Option<String>,
         line: String,
-    ) -> String {
+    ) -> Result<String, (String, String)> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (sender, answers) = mpsc::sync_channel(1);
         let sent = {
             let mut inner = self.lock();
-            let machine = inner
+            let (owner, machine) = inner
                 .bindings
                 .get(directory)
-                .map(|binding| binding.saved.machine.clone())
-                .unwrap_or_else(|| "the other Mac".into());
+                .map(|binding| (binding.saved.owner.clone(), binding.saved.machine.clone()))
+                .unwrap_or_else(|| (String::new(), "the other Mac".into()));
             let mut sent = false;
             // The latest connection first; one that is closing is dropped.
             while let Some(index) = inner
@@ -535,20 +537,18 @@ impl AgentSockets {
             if sent {
                 Ok(())
             } else {
-                Err(machine)
+                Err((owner, machine))
             }
         };
-        if let Err(machine) = sent {
-            return not_connected(&machine);
-        }
+        sent?;
         let answer = answers.recv_timeout(ANSWER_TIMEOUT);
         self.lock().pending.remove(&id);
-        answer.unwrap_or_else(|_| {
+        Ok(answer.unwrap_or_else(|_| {
             error_line(
                 "cherry_unreachable",
                 "Cherry did not answer within the time an agent command waits.",
             )
-        })
+        }))
     }
 }
 
@@ -629,6 +629,33 @@ fn listen(
     }
 }
 
+/// The answer to an agent's request: the serving app's, else the host's
+/// own for the commands it answers (`agent_commands`), else "not
+/// connected".
+fn answer_or_relay(
+    host: &Host,
+    directory: &str,
+    path: &Path,
+    session: Option<String>,
+    line: String,
+) -> String {
+    let invocation = agent_commands::invocation(&line);
+    match host.agents.relay(directory, path, session.clone(), line) {
+        Ok(answer) => answer,
+        Err((owner, machine)) => match invocation {
+            Some(invocation) if !owner.is_empty() && agent_commands::answers(&invocation) => {
+                let caller = agent_commands::Caller {
+                    owner: &owner,
+                    machine: &machine,
+                    session,
+                };
+                agent_commands::answer(host, &caller, &invocation)
+            }
+            _ => not_connected(&machine),
+        },
+    }
+}
+
 /// One agent connection: its request line, then the answer line.
 fn serve_agent(host: &Host, stream: UnixStream, directory: &str, path: &Path) {
     let _ = stream.set_nonblocking(false);
@@ -645,7 +672,7 @@ fn serve_agent(host: &Host, stream: UnixStream, directory: &str, path: &Path) {
         Ok(_) if line.last() == Some(&b'\n') => {
             line.pop();
             match String::from_utf8(line) {
-                Ok(line) => host.agents.relay(directory, path, session, line),
+                Ok(line) => answer_or_relay(host, directory, path, session, line),
                 Err(_) => error_line("invalid_line", "The request is not UTF-8."),
             }
         }

@@ -2108,6 +2108,12 @@ released) and `Ping`, a control connection may send:
   345 s for its answer; 64 agent connections are served at once.
   `StopServingAgents{directory}` removes the socket and its saved binding.
 
+While no connection serves an agent socket, the daemon answers the session
+commands of `cherry` itself (`ls`, `show`, `read`, `wait`, `send`, `keys`,
+`whoami`) for the sessions of the socket's owner with a `cherry.tab` tag, in
+the app's answer shapes, and every other command `cherry_unreachable`
+(`agent_commands.rs`; docs/specs/agent-control-in-host.md, phase 2).
+
 `Create` carries `request_id`, `name`, `cwd`, `command`, `env`, `cols`,
 `rows`, and optionally `owner` (at most 256 bytes), `tags` (at most 64,
 keys of 1 to 128 bytes, 16 KiB in all), `colors` (protocol 7:

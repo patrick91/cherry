@@ -1,7 +1,7 @@
 # Agent Control In The Session Host
 
-Status: in progress (phase 0 shipped in #107; this document is the plan for
-the rest).
+Status: in progress (phase 0 shipped in #107, phase 1 in #108; this document
+is the plan for the rest).
 
 ## Problem
 
@@ -93,17 +93,28 @@ cancelled), so `RemoteMCPForwards` stays only for older hosts.
 
 ### Phase 2: the host answers session commands
 
-The host parses the `runCommand` words of the commands that only need
-sessions and answers them itself, whether or not an app serves the socket:
-`cherry ls`, `read`, `send` (and `send --submit`), `status`, `wait` (idle,
-from program status or output going quiet), `whoami`. Scope: sessions of the
-caller's owner on this Mac. Output keeps the app's shapes (the `ProcessSummary`
-keys an agent reads) and its error codes; cursors (`output_version`,
-`agent_turn`) are the host's own for every hosted session, so they never jump
-between authorities. Anything else is relayed to the serving app, or answered
-`needs_cherry` ("this needs Cherry on <machine>, which is not connected").
-The command table the host knows is generated from `CherryCLI.commands` into
-a checked-in JSON fixture that a Swift test and a Rust test compare.
+While no app serves an agent socket, the host answers the `runCommand`
+words of the commands that only need sessions itself
+(`Host/crates/cherry-host/src/agent_commands.rs`): `cherry ls`, `show`,
+`read`, `wait`, `send` (an agent's message with Enter and, by default, a wait
+for its turn; a terminal's line), `keys` and `whoami`. The tabs it reaches
+are the sessions of the socket's owner (the `ServeAgents` owner) that have a
+`cherry.tab` tag; IDs are those tabs' (so an ID from the app still works),
+names and `ls` stay in the caller's project (its session's `cherry.project`,
+or `--project-root`). Output keeps the app's shapes as far as the host knows
+them (`ProcessSummary` without window state, the tools' results, their error
+codes, `needsStandardInput` for `-`); `output_version` is the host's output
+offset. Typing goes through the host's input gate under one lock per session.
+`wait` ends on the root program status record (OSC 7501) for an agent that
+reports one, else on output going quiet. Every other command is
+`cherry_unreachable` naming what still works.
+
+While an app serves the socket, every request goes to it as in phase 1: the
+app's typing locks, reply watches, task approvals and monitors stay
+authoritative until they move (phases 3 and 4). So `output_version` and
+`agent_turn` are each authority's own; an agent that switches between them
+mid-wait sees a new baseline, which `wait` tolerates (it compares against
+its own start).
 
 ### Phase 3: `agentd`
 
@@ -133,7 +144,7 @@ still need.
 
 - [x] 0: forwards follow master restarts (#107).
 - [x] 1: agent socket and relay.
-- [ ] 2: session commands in the host.
+- [x] 2: session commands in the host.
 - [ ] 3: agentd: monitors and waits.
 - [ ] 4: spawn and tasks.
 - [ ] 5: cleanup.

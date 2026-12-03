@@ -1,3 +1,4 @@
+mod agents;
 mod connection;
 mod daemon;
 mod environment;

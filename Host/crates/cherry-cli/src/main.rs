@@ -1180,6 +1180,8 @@ pub(crate) fn message_kind(message: &ServerMessage) -> &'static str {
         ServerMessage::Event { .. } => "event",
         ServerMessage::ScreenText { .. } => "screen text",
         ServerMessage::Status { .. } => "status",
+        ServerMessage::ServingAgents { .. } => "serving agents",
+        ServerMessage::AgentRequest { .. } => "agent request",
     }
 }
 

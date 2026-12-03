@@ -369,6 +369,15 @@ final class RemoteDeviceStore: ObservableObject {
         if let forwards = RemoteMCPForwards.existing {
             Task { await forwards.stop(deviceID: id) }
         }
+        if let hosting = hostings[id], let installation = installationID() {
+            // The agent socket its host serves for this Mac's tabs goes too.
+            let control = hosting.control
+            let directory = RemoteMCPPaths.directoryName(installationID: installation, deviceID: id)
+            control.agentRequestHandler = nil
+            if control.state == .connected {
+                Task { try? await control.stopServingAgents(directory: directory) }
+            }
+        }
         if let hosting = hostings.removeValue(forKey: id), !hosting.isInUse {
             // One still in use stays registered: its windows and ends keep
             // it, and adding the Mac again takes it back.
@@ -513,7 +522,50 @@ final class RemoteDeviceStore: ObservableObject {
             else { return }
             self.update(deviceID) { $0.userTemporaryDirectory = directory }
         }
-        Task { await forwards.ensure(target) }
+        Task { @MainActor [weak self] in
+            // The device's host serves the agent socket itself when it can
+            // (docs/specs/agent-control-in-host.md); the forward is for
+            // hosts that cannot.
+            if let self, await self.serveAgentsThroughHost(of: id, installationID: installation, forwards: forwards) { return }
+            await forwards.ensure(target)
+        }
+    }
+
+    /// Asks the device's host to serve its tabs' agent socket and relay
+    /// their requests over the device's control connection (a cancelled
+    /// forward of ours first: its listener is in the way). False when the
+    /// host cannot (an older build) or refused: then the forward does it.
+    private func serveAgentsThroughHost(of id: UUID, installationID: UUID, forwards: RemoteMCPForwards) async -> Bool {
+        guard let hosting = hostings[id], let server = RemoteMCPForwards.appServer else { return false }
+        let control = hosting.control
+        let directory = RemoteMCPPaths.directoryName(installationID: installationID, deviceID: id)
+        control.agentRequestHandler = { [weak server] request in
+            guard let server else {
+                return HostControl.agentErrorLine(code: "cherry_unreachable", message: "Cherry's control server is not running.")
+            }
+            return await server.answerRelayedAgentRequest(request.line, deviceID: id, hostSession: request.session)
+        }
+        if forwards.states[id] != nil { await forwards.stop(deviceID: id) }
+        do {
+            let socket = try await control.serveAgents(
+                owner: PersistentLocalSessions.remoteOwner(installationID: installationID),
+                machine: RemoteMCPLaunch.thisMacName,
+                directory: directory
+            )
+            let temporary = ((socket as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
+            if device(id: id)?.userTemporaryDirectory != temporary, canWrite(),
+               RemoteMCPPaths.validTemporaryDirectory(temporary, source: "the host") != nil {
+                update(id) { $0.userTemporaryDirectory = temporary }
+            }
+            return true
+        } catch HostedSessionError.rejected(let code, _) where code == "unsupported_operation" {
+            control.agentRequestHandler = nil
+            return false
+        } catch {
+            SessionLog.error("The session host on \(device(id: id)?.name ?? "a Mac") cannot serve its agents' socket: \(error.localizedDescription)")
+            control.agentRequestHandler = nil
+            return false
+        }
     }
 
     /// On each connection of the device's control: marks the build

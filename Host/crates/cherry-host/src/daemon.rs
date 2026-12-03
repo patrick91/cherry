@@ -517,6 +517,9 @@ pub struct Host {
     refusals: Mutex<Diagnostics>,
     /// Subscribed connections, and what they have not heard yet.
     subscribers: Mutex<Subscribers>,
+    /// The sockets agents on this Mac send their commands to
+    /// (`ClientMessage::ServeAgents`).
+    pub agents: crate::agents::AgentSockets,
 }
 
 /// Connections that asked for events (`Subscribe`).
@@ -954,7 +957,7 @@ fn watch_agents(host: &Host, wake: mpsc::Receiver<()>) {
 
 /// The process at the other end of a connection.
 #[cfg(target_os = "linux")]
-fn peer_pid(stream: &UnixStream) -> Option<u32> {
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
     let mut credentials: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
     let found = unsafe {
@@ -972,7 +975,7 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
 
 /// The process at the other end of a connection.
 #[cfg(target_os = "macos")]
-fn peer_pid(stream: &UnixStream) -> Option<u32> {
+pub(crate) fn peer_pid(stream: &UnixStream) -> Option<u32> {
     let mut pid: libc::pid_t = 0;
     let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
     let found = unsafe {
@@ -1123,7 +1126,17 @@ pub fn serve(path: &Path) -> Result<()> {
         agents_wake,
         refusals: Mutex::new(Diagnostics::default()),
         subscribers: Mutex::new(Subscribers::default()),
+        agents: crate::agents::AgentSockets::default(),
     });
+    // The agent sockets an earlier daemon served, bound again (one the
+    // daemon this one replaced still listens on is waited for briefly).
+    let restoring = host.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("cherry-agent-sockets".into())
+        .spawn(move || crate::agents::AgentSockets::restore(&restoring))
+    {
+        log(format_args!("cannot bind the agent sockets again: {error}"));
+    }
     let watched = host.clone();
     if let Err(error) = thread::Builder::new()
         .name("cherry-agents".into())

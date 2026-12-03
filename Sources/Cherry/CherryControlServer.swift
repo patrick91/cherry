@@ -611,6 +611,32 @@ final class CherryControlServer: @unchecked Sendable {
         }
     }
 
+    /// A request line an agent on a device sent to its host's agent socket,
+    /// relayed over that device's control connection
+    /// (`HostControl.agentRequestHandler`, docs/specs/agent-control-in-host.md):
+    /// answered as the device's listener answers it, with one more check:
+    /// when the host found the session the agent runs in, its token must be
+    /// that session's tab's (a token copied into another session is refused).
+    @MainActor
+    func answerRelayedAgentRequest(_ line: String, deviceID: UUID, hostSession: String?) async -> String {
+        let data = Data(line.utf8)
+        let response: CherryControlResponse
+        if let hostSession, let credentials = (try? CherryControlEnvelope.decode(data))?.0,
+           let caller = try? remoteCaller(credentials, origin: .device(deviceID)),
+           caller.session.persistentSession?.sessionID != hostSession {
+            response = .init(error: .init(
+                code: "unauthorized",
+                message: "This Cherry token belongs to another tab than the one this command runs in."
+            ))
+        } else {
+            response = await handleRequestData(data, callerChain: nil, origin: .device(deviceID))
+        }
+        guard let encoded = try? JSONEncoder().encode(response) else {
+            return HostControl.agentErrorLine(code: "internal_error", message: "Cherry could not encode its answer.")
+        }
+        return String(decoding: encoded, as: UTF8.self)
+    }
+
     /// A connection from a process of another account (or one whose
     /// account cannot be read): refused before its request is read.
     nonisolated static let otherAccountRefused = CherryControlError(

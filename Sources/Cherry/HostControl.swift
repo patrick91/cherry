@@ -950,6 +950,8 @@ final class HostControl: ObservableObject {
                 scheduleIdleDisconnectIfUnused()
             } else if case .event(let event) = response.message {
                 apply(event, from: connection)
+            } else if case .agentRequest(let request) = response.message {
+                answerAgentRequest(request, on: connection)
             }
             // Anything else without a `req` (attachment traffic, which
             // includes every binary frame) is not for a control connection.
@@ -1471,6 +1473,50 @@ final class HostControl: ObservableObject {
         case .screenText(let screen): return screen
         case let other: throw Self.unexpected(other)
         }
+    }
+
+    // MARK: Agent sockets (docs/specs/agent-control-in-host.md)
+
+    /// Answers the requests agents send to the agent sockets this
+    /// connection serves (`serveAgents`): the answer line for a request
+    /// line. Requests that come while it is nil are answered "not
+    /// connected".
+    var agentRequestHandler: (@MainActor (HostAgentRequest) async -> String)?
+
+    /// Asks the host to bind the agent socket `directory` names there and
+    /// send this connection the requests made on it; its path. Only for
+    /// this connection: ask again after a reconnect. Throws
+    /// `.rejected(unsupported_operation)` from a host that has none.
+    func serveAgents(owner: String, machine: String, directory: String) async throws -> String {
+        switch try await request(.serveAgents(owner: owner, machine: machine, directory: directory)) {
+        case .servingAgents(let socket): return socket
+        case let other: throw Self.unexpected(other)
+        }
+    }
+
+    /// The host removes the agent socket `directory` names.
+    func stopServingAgents(directory: String) async throws {
+        try expectOK(try await request(.stopServingAgents(directory: directory)))
+    }
+
+    private func answerAgentRequest(_ request: HostAgentRequest, on connection: HostControlConnection) {
+        Task { @MainActor [weak self] in
+            let line: String
+            if let handler = self?.agentRequestHandler {
+                line = await handler(request)
+            } else {
+                line = Self.agentErrorLine(code: "cherry_unreachable", message: "Cherry is not answering agents of this Mac right now.")
+            }
+            guard let self, self.connection === connection else { return }
+            _ = try? await self.send(.agentAnswer(id: request.id, line: line), on: connection, timeout: nil, background: true)
+        }
+    }
+
+    /// An answer line in the app's error shape.
+    nonisolated static func agentErrorLine(code: String, message: String) -> String {
+        let object = ["error": ["code": code, "message": message]]
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]) else { return "{}" }
+        return String(decoding: data, as: UTF8.self)
     }
 
     /// Clears the history above the session's screen (its host's copy: what

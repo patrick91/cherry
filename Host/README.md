@@ -2090,6 +2090,23 @@ released) and `Ping`, a control connection may send:
   the primary screen's is kept), or while the session's holder is not
   connected, and with `unsupported_operation` for a holder older than link
   version 7.
+- `ServeAgents{owner, machine, directory}` (protocol 7, an app's control
+  connection; docs/specs/agent-control-in-host.md): bind the agent socket
+  `<per-user temporary directory>/<directory>/control.sock` (Darwin's
+  `DARWIN_USER_TEMP_DIR`, else the socket directory; `directory` is
+  `cherry-mcp-` and up to 64 hexadecimal digits, made 0700; a socket
+  something still listens on is refused) and send this connection each
+  request line an agent writes there as `AgentRequest{id, socket, session,
+  line}` (never dropped; `session` is the session whose program is the
+  caller or an ancestor of it). The app answers with `AgentAnswer{id,
+  line}` (answered `Ok`), whose line goes to the agent as it is. Answered
+  `ServingAgents{socket}`. The binding is saved (`agent-sockets.json` in the
+  state directory) and bound again by later daemons; while no connection
+  serves it, an agent gets `cherry_unreachable` "Cherry on <machine> is not
+  connected" at once, and a request pending when its connection closes
+  gets it too. A request line is at most 8 MiB, read within 15 s, and waits
+  345 s for its answer; 64 agent connections are served at once.
+  `StopServingAgents{directory}` removes the socket and its saved binding.
 
 `Create` carries `request_id`, `name`, `cwd`, `command`, `env`, `cols`,
 `rows`, and optionally `owner` (at most 256 bytes), `tags` (at most 64,

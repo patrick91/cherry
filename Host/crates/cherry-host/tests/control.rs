@@ -1272,13 +1272,28 @@ fn session_env(
 ) -> (SessionInfo, HashMap<String, String>) {
     let session = created(create(host, cwd, vec!["/usr/bin/env".into()], env));
     host.wait(&session.id, |s| s.state == SessionState::Exited);
-    let text = match host.call(ClientMessage::Screen {
+    // What env printed (PATH, which the host always sets, among it). Once
+    // on CI a read right after the exit had none of it: read until it
+    // shows, for at most 5 seconds.
+    let screen = || match host.call(ClientMessage::Screen {
         id: session.id.clone(),
         scrollback: true,
         max_lines: None,
     }) {
         ServerMessage::ScreenText { text, .. } => text,
         other => panic!("{other:?}"),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let text = loop {
+        let text = screen();
+        if text.lines().any(|line| line.starts_with("PATH=")) {
+            break text;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "env's output never showed ({cwd}): {text:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
     };
     let env = text
         .lines()

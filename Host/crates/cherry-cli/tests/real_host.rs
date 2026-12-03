@@ -1963,11 +1963,12 @@ fn restart_replaces_the_daemon_and_keeps_its_running_sessions() {
 
 /// Read a client's terminal (the PTY master) at `rate` bytes a second (as
 /// fast as it comes: None) until `stop` is set, noting when each read came
-/// and how much it took.
+/// and how much it took, and counting the bytes in `taken` as they come.
 fn read_terminal(
     master: File,
     rate: Option<usize>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    taken: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> thread::JoinHandle<Vec<(Instant, usize)>> {
     thread::spawn(move || {
         let mut master = master;
@@ -1990,6 +1991,7 @@ fn read_terminal(
                 Ok(0) => break,
                 Ok(n) => {
                     total += n;
+                    taken.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
                     arrivals.push((Instant::now(), n));
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -2022,16 +2024,32 @@ fn a_slow_terminal_holds_back_neither_the_program_nor_a_faster_window() {
     let id = created["id"].as_str().unwrap();
     let mut fast = Attached::new(&host, id, 80, 24);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let rate = 50 * 1024;
-    let fast_reader = read_terminal(fast.master.try_clone().unwrap(), None, stop.clone());
+    let fast_taken = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fast_reader = read_terminal(
+        fast.master.try_clone().unwrap(),
+        None,
+        stop.clone(),
+        fast_taken.clone(),
+    );
     // The fast window's pace alone, on this machine (a debug build takes
-    // about 800 KB/s here, a loaded CI runner far less).
+    // about 800 KB/s here, a loaded CI runner as little as 110 KB/s).
     thread::sleep(Duration::from_secs(1));
     let alone_from = Instant::now();
+    let taken_before = fast_taken.load(std::sync::atomic::Ordering::SeqCst);
     thread::sleep(Duration::from_secs(2));
     let alone_to = Instant::now();
+    let alone_rate = (fast_taken.load(std::sync::atomic::Ordering::SeqCst) - taken_before) as f64
+        / (alone_to - alone_from).as_secs_f64();
+    // The slow window takes an eighth of that (at most 50 KiB/s), so the
+    // fast one keeping its pace is well past the slow one's on any machine.
+    let rate = ((alone_rate / 8.0) as usize).clamp(8 * 1024, 50 * 1024);
     let mut slow = Attached::new(&host, id, 80, 24);
-    let slow_reader = read_terminal(slow.master.try_clone().unwrap(), Some(rate), stop.clone());
+    let slow_reader = read_terminal(
+        slow.master.try_clone().unwrap(),
+        Some(rate),
+        stop.clone(),
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
     // The slow window's buffers fill first.
     thread::sleep(Duration::from_secs(3));
     let from = Instant::now();
@@ -2045,16 +2063,9 @@ fn a_slow_terminal_holds_back_neither_the_program_nor_a_faster_window() {
             .filter(|(at, _)| (from..=to).contains(at))
             .collect()
     };
-    let all_fast_arrivals = fast_reader.join().unwrap();
-    let fast_arrivals = window(&all_fast_arrivals);
+    let fast_arrivals = window(&fast_reader.join().unwrap());
     let slow_arrivals = window(&slow_reader.join().unwrap());
     let bytes = |arrivals: &[(Instant, usize)]| arrivals.iter().map(|(_, n)| n).sum::<usize>();
-    let alone_rate = all_fast_arrivals
-        .iter()
-        .filter(|(at, _)| (alone_from..=alone_to).contains(at))
-        .map(|(_, n)| n)
-        .sum::<usize>() as f64
-        / (alone_to - alone_from).as_secs_f64();
     let seconds = (to - from).as_secs_f64();
     let (fast_rate, slow_rate) = (
         bytes(&fast_arrivals) as f64 / seconds,
@@ -2066,7 +2077,7 @@ fn a_slow_terminal_holds_back_neither_the_program_nor_a_faster_window() {
     // at least half what it took alone, and well past the slow one's.
     assert!(
         fast_rate > 0.5 * alone_rate && fast_rate > 2.0 * slow_rate,
-        "fast {fast_rate:.0} B/s (alone {alone_rate:.0} B/s), slow {slow_rate:.0} B/s"
+        "fast {fast_rate:.0} B/s (alone {alone_rate:.0} B/s), slow {slow_rate:.0} B/s of {rate}"
     );
     // Evenly: no long pause.
     let mut last = from;

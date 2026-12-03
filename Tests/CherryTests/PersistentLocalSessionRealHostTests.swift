@@ -1519,12 +1519,14 @@ final class MainThreadHeartbeat {
 }
 
 /// The longest the main thread may stop answering while a Stop runs and
-/// its program ends. CI's own main thread pauses 80–90 ms now and then
-/// whatever runs (one gap reached 155 ms with Stop taking 11 ms), so this
-/// bounds work done after the call; a Stop that waited for its program
-/// would block for its whole grace period (HUP → TERM → KILL), hundreds of
-/// milliseconds at least.
-private let stopMainThreadGapLimit: CFTimeInterval = 0.3
+/// its program ends. CI's own main thread pauses now and then whatever runs
+/// (80–90 ms often; 155 ms, and 307 ms on a loaded macOS runner, with Stop
+/// taking 11 ms), so this bounds work done after the call. A Stop that
+/// waited for a program ignoring HUP and TERM would block until its KILL:
+/// 700 ms after the HUP for a native tab
+/// (`ShellProcessController.terminateNativeShellSession`), 4 s for a
+/// persistent one (the holder's `kill_grace`, 2 s a step), so well past this.
+private let stopMainThreadGapLimit: CFTimeInterval = 0.5
 
 /// The longest the Stop call itself may take on the main thread (the
 /// target is ~50 ms; CI measured 2–11 ms).

@@ -716,6 +716,9 @@ struct Throttled {
     rate: Arc<AtomicUsize>,
     started: Instant,
     taken: usize,
+    /// When bytes came off the socket: a frame read at a slow rate takes
+    /// a while to arrive whole, which says nothing of the host.
+    arrivals: Vec<Instant>,
 }
 
 impl Read for Throttled {
@@ -737,13 +740,16 @@ impl Read for Throttled {
         };
         let read = self.socket.read(&mut buffer[..want])?;
         self.taken += read;
+        if read > 0 {
+            self.arrivals.push(Instant::now());
+        }
         Ok(read)
     }
 }
 
 /// Follow an attachment's screen on a thread, taking its output at `rate`
 /// (see `Throttled`), until the screen shows `until`. `offset` tells how far
-/// it got; the thread returns the screen, and when output arrived.
+/// it got; the thread returns the screen, and when bytes arrived.
 fn follow_slowly(
     socket: UnixStream,
     rate: Arc<AtomicUsize>,
@@ -760,8 +766,8 @@ fn follow_slowly(
             rate,
             started: Instant::now(),
             taken: 0,
+            arrivals: Vec::new(),
         };
-        let mut arrivals = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(120);
         while !screen.text().contains(until) {
             assert!(Instant::now() < deadline, "timed out waiting for {until:?}");
@@ -769,12 +775,9 @@ fn follow_slowly(
                 .unwrap()
                 .expect("the attachment ended");
             screen.apply(&message);
-            if matches!(message, ServerMessage::Output { .. }) {
-                arrivals.push(Instant::now());
-            }
             offset.store(screen.offset, Ordering::SeqCst);
         }
-        (screen, arrivals)
+        (screen, client.arrivals)
     })
 }
 

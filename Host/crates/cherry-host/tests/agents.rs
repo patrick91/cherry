@@ -436,3 +436,100 @@ fn with_no_app_the_host_answers_the_session_commands_itself() {
     assert_eq!(error_code(&spawn), "cherry_unreachable");
     end_sessions(&host.dir().join("host.sock"));
 }
+
+#[test]
+fn with_no_app_the_host_keeps_monitors_and_wakes_an_idle_subscriber() {
+    let host = Host::new();
+    let directory = directory_name();
+    let socket = App::connect(&host).serve(&directory);
+    wait_for("the app's connection to close", || {
+        ask(&socket, "{}").contains("is not connected")
+    });
+    let worker_tab = Uuid::new_v4().to_string();
+    create_tab(
+        &host,
+        "Cherry@test",
+        &worker_tab,
+        "agent",
+        "Echo",
+        &[
+            "/bin/sh",
+            "-c",
+            "while read line; do echo \"got:$line\"; done",
+        ],
+    );
+    // The subscriber subscribes from its own session, then echoes what it
+    // is typed.
+    let answered = host.dir().join("subscribed");
+    let subscriber_tab = Uuid::new_v4().to_string();
+    create_tab(
+        &host,
+        "Cherry@test",
+        &subscriber_tab,
+        "agent",
+        "Boss",
+        &[
+            "/usr/bin/perl",
+            "-MIO::Socket::UNIX",
+            "-e",
+            r#"$| = 1; my $s = IO::Socket::UNIX->new(Peer => $ARGV[0]) or die; print $s "$ARGV[2]\n"; my $a = <$s>; open(my $f, '>', $ARGV[1]) or die; print $f $a; close($f); while (my $l = <STDIN>) { print "heard: $l"; }"#,
+            &socket.display().to_string(),
+            &answered.display().to_string(),
+            &command_line(&["subscribe", "Echo"], None),
+        ],
+    );
+    wait_for("the subscription", || answered.exists());
+    let answer: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&answered).unwrap()).unwrap();
+    let output: serde_json::Value = serde_json::from_str(
+        answer["result"]["runCommand"]["_0"]["standardOutput"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let id = output["subscription"]["subscription_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(id.starts_with("mon-h"), "{output}");
+    assert_eq!(output["subscription"]["wake"], true, "{output}");
+    assert_eq!(
+        output["subscription"]["subscriber_process_id"],
+        subscriber_tab.to_uppercase()
+    );
+
+    // The worker answers and goes quiet: done, and the idle subscriber is
+    // told.
+    run_command(&socket, &["send", "Echo", "hi", "--no-wait"], None);
+    wait_for("the wake line", || {
+        run_command(&socket, &["read", "Boss"], None)["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| {
+                line.as_str().is_some_and(|line| {
+                    line.starts_with(&format!(
+                        "heard: [cherry] Monitor {id}: 1 event ready (1 done)."
+                    ))
+                })
+            })
+    });
+    let events = run_command(&socket, &["events", &id, "--timeout", "1000"], None);
+    let event = &events["events"][0];
+    assert_eq!(event["type"], "done", "{events}");
+    assert_eq!(event["basis"], "output_quiet");
+    assert_eq!(event["process_id"], worker_tab.to_uppercase());
+
+    // An app serves the socket again: the host's subscription is still the
+    // host's to answer.
+    let mut app = App::connect(&host);
+    app.serve(&directory);
+    let listed = run_command(&socket, &["events", &id, "--timeout", "100"], None);
+    assert_eq!(listed["subscription_id"], id.as_str(), "{listed}");
+    // Nothing reached the app (a request would come before this reply).
+    app.call(ClientMessage::List);
+    assert!(app.requests.is_empty());
+    let removed = run_command(&socket, &["unsubscribe", &id], None);
+    assert_eq!(removed["removed"], true);
+    end_sessions(&host.dir().join("host.sock"));
+}

@@ -1,4 +1,5 @@
 mod agent_commands;
+mod agent_monitors;
 mod agents;
 mod connection;
 mod daemon;

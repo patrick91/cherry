@@ -43,6 +43,16 @@ private extension ControlAgentWaitHarness {
         session.ingestTestingData(Data("\u{1B}[2J\u{1B}[H".utf8) + Data(text.replacingOccurrences(of: "\n", with: "\r\n").utf8))
     }
 
+    /// `screen`, once the tab took the frame: the processor hands output to
+    /// the tab a turn or more later (later still on a loaded machine), and
+    /// only then does its content count as changed. A report sent before
+    /// that reads idle, then working (the late frame), then idle again.
+    func screenShown(_ text: String, on session: TerminalSession) async {
+        let before = session.contentVersion
+        screen(text, on: session)
+        #expect(await eventually { session.contentVersion != before }, "the frame never reached the tab")
+    }
+
     /// A whole frame on the alternate screen (Claude Code's), so no earlier
     /// frame stays above it.
     func alternateScreen(_ lines: [String], on session: TerminalSession) {
@@ -223,7 +233,7 @@ struct ControlAgentMonitorTests {
         #expect(none.events.isEmpty && none.timedOut)
 
         // Its last frame, then its report (as Claude Code sends them).
-        harness.screen("⏺ Done.\n\n❯ \n", on: worker)
+        await harness.screenShown("⏺ Done.\n\n❯ \n", on: worker)
         try await Task.sleep(for: .milliseconds(100))
         harness.report("state=done:app=claude-code", on: worker)
         let waited = try await harness.events(id)

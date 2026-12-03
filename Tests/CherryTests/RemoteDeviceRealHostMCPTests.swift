@@ -113,15 +113,34 @@ private func readFile(_ url: URL) -> String {
         try FileManager.default.createDirectory(atPath: remoteDirectory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         FileManager.default.createFile(atPath: remoteSocket, contents: Data())
         let state = await forwards.ensure(target)
-        let controlPath = try #require(manager.controlPathIfUp(for: mac.name))
+        let master = try #require(manager.upMaster(for: mac.name))
+        let controlPath = master.controlPath
         let local = server.deviceListenerURL(deviceID: mac.deviceID).path
-        #expect(state == .up(controlPath: controlPath, remoteSocket: remoteSocket, localSocket: local))
+        #expect(state == .up(controlPath: controlPath, master: master.start, remoteSocket: remoteSocket, localSocket: local))
         #expect(readFile(mac.root.appendingPathComponent("forwards")).contains("forward \(controlPath) -R \(remoteSocket):\(local)"))
         var status = stat()
         #expect(lstat(remoteDirectory, &status) == 0 && status.st_mode & 0o777 == 0o700)
         // Asked again with the same master: the same forward, nothing made.
         #expect(await forwards.ensure(target) == state)
         #expect(readFile(mac.root.appendingPathComponent("forwards")).components(separatedBy: "\n").filter { $0.hasPrefix("forward") }.count == 1)
+
+        // The master restarts at the same control path while the device's
+        // control stays connected (no reconnect asks): the forward is made
+        // again on the new master by itself, a failed try retried.
+        forwards.keeps = { $0 == mac.deviceID }
+        forwards.retryDelay = (0.2, 1)
+        let lease = manager.acquire(mac.name, environment: mac.shell.environment)
+        let pid = try #require(pid_t(readFile(URL(fileURLWithPath: controlPath + ".pid"))))
+        kill(pid, SIGTERM)
+        try await mac.waitFor("the forward on the restarted master", timeout: 20) {
+            readFile(mac.root.appendingPathComponent("forwards")).components(separatedBy: "\n").filter { $0.hasPrefix("forward") }.count == 2
+                && { if case .up? = forwards.states[mac.deviceID] { return true } else { return false } }()
+        }
+        let restarted = try #require(manager.upMaster(for: mac.name))
+        #expect(restarted.controlPath == controlPath && restarted.start != master.start)
+        #expect(await forwards.ensure(target) == .up(controlPath: controlPath, master: restarted.start, remoteSocket: remoteSocket, localSocket: local))
+        lease.release()
+        forwards.keeps = { _ in false }
 
         // An agent's shell in a tab there.
         let tab = workspace.addSession(title: "Agent")
@@ -212,7 +231,9 @@ private func readFile(_ url: URL) -> String {
         // the forward again, removing the socket the old one left.
         forwards.masterStopped(mac.name)
         #expect(forwards.states[mac.deviceID] == nil)
-        #expect(await forwards.ensure(target) == state)
+        let remade = await forwards.ensure(target)
+        let current = try #require(manager.upMaster(for: mac.name))
+        #expect(remade == .up(controlPath: current.controlPath, master: current.start, remoteSocket: remoteSocket, localSocket: local))
         let again = try await runThere("\"$CHERRY_CLI\" tool list_processes", name: "again")
         #expect(again.status == "0", "\(again.output)")
 

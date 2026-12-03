@@ -503,6 +503,10 @@ final class RemoteDeviceStore: ObservableObject {
             deviceID: id, destination: device.sshDestination, machine: device.name, installationID: installation
         )
         let forwards = RemoteMCPForwards.shared
+        forwards.keeps = { [weak self] deviceID in
+            guard let self, self.forwardsMCP, self.device(id: deviceID) != nil else { return false }
+            return self.hostings[deviceID]?.control.state == .connected
+        }
         forwards.temporaryDirectoryFound = { [weak self] deviceID, directory in
             guard let self, self.device(id: deviceID)?.userTemporaryDirectory != directory, self.canWrite(),
                   RemoteMCPPaths.validTemporaryDirectory(directory, source: "the forward") != nil

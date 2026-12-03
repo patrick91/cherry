@@ -218,6 +218,17 @@ final class HostSSHMasterManager: @unchecked Sendable {
         }
     }
 
+    /// The control path and start (`generation`) of the destination's
+    /// first master while it is up, else nil. A master that restarts keeps
+    /// its control path, so only the start tells two masters apart: what
+    /// was made through one (a forward) went with it.
+    func upMaster(for destination: String) -> (controlPath: String, start: Int)? {
+        lock.withLock {
+            guard let master = masters[destination], master.phase == .up else { return nil }
+            return (master.controlPath, master.generation)
+        }
+    }
+
     /// For an attach adapter launch (named by `launch`): the control path
     /// while the master is up and has room for it (`maxChannelsPerMaster`
     /// launches), and the launch then keeps it running until `endLaunch`.

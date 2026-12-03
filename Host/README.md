@@ -2110,9 +2110,12 @@ released) and `Ping`, a control connection may send:
 
 While no connection serves an agent socket, the daemon answers the session
 commands of `cherry` itself (`ls`, `show`, `read`, `wait`, `send`, `keys`,
-`whoami`) for the sessions of the socket's owner with a `cherry.tab` tag, in
+`whoami`, and monitors: `subscribe`, `events`, `unsubscribe`,
+`subscriptions`, with wake lines, `agent_monitors.rs`) for the sessions of the socket's owner with a `cherry.tab` tag, in
 the app's answer shapes, and every other command `cherry_unreachable`
-(`agent_commands.rs`; docs/specs/agent-control-in-host.md, phase 2).
+(`agent_commands.rs`; docs/specs/agent-control-in-host.md, phases 2 and 3).
+A subscription the host made (`mon-h…`) is answered by the host even while a
+connection serves the socket.
 
 `Create` carries `request_id`, `name`, `cwd`, `command`, `env`, `cols`,
 `rows`, and optionally `owner` (at most 256 bytes), `tags` (at most 64,

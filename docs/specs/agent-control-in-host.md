@@ -39,8 +39,8 @@ with workers on another keeps needing the app that has both in its windows.
 | --- | --- |
 | Sessions, screens, input, program status, exits, names, tags | the host of the Mac they run on |
 | Caller identity (which session a process belongs to) | that host: peer pid, the session's process tree |
-| Waits, monitors, wake lines, reply watches (phase 3) | `cherry-host agentd` on that Mac |
-| Tasks and runs, spawned workers (phase 4) | `agentd`, with the app's launch templates |
+| Waits, monitors, wake lines (phase 3) | that host, while no app serves its agents |
+| Tasks and runs, spawned workers (phase 4) | that host, while no app serves its agents, with the app's agent list |
 | Windows, projects, cherry.toml commands, to-dos, Quick View, selection | the app |
 
 Tabs map to sessions by the `cherry.tab` tag (`PersistentSessionTag.tab`);
@@ -116,13 +116,33 @@ authoritative until they move (phases 3 and 4). So `output_version` and
 mid-wait sees a new baseline, which `wait` tolerates (it compares against
 its own start).
 
-### Phase 3: `agentd`
+### Phase 3: monitors in the host
 
-`cherry-host agentd`, a client of its daemon started on demand, restartable
-on its own, takes subscriptions, wake lines and reply watches from the app's
-`AgentMonitorRegistry`, driven by host events (program status changes,
-exits) instead of 250 ms samples, and types its lines through the host
-(`SendInput`) under one typing lock per session.
+While no app serves the socket, the host also answers `cherry subscribe`,
+`events`, `unsubscribe` and `subscriptions`
+(`Host/crates/cherry-host/src/agent_monitors.rs`), with the app's shapes
+(`SubscriptionInfo`, `MonitorEvent`, the cursor rules of `wait_for_events`)
+and its event rules as far as the host sees them: `done` when an agent's
+reported status (OSC 7501) comes back to idle, or, for an agent that reports
+none, once its output went quiet for 2 s after a line the host typed
+(`basis: output_quiet`); `needs_input`, `permission` and `error` from the
+status record; `exited`, `closed`; `output_match` over the last 200 lines.
+A sampler thread (every 250 ms while subscriptions exist) types the app's
+wake line ("[cherry] Monitor … ready (…). Run cherry events … to read
+them.") into an idle subscriber, at most every 5 s, not within 10 s of a
+line the host typed, under the session's typing lock. Subscriptions live in
+the daemon's memory, as the app's do in its own.
+
+A host subscription's ID starts `mon-h` (the app's are `mon-` and 16 hex
+digits, never `h`), and `events`/`unsubscribe` naming one are answered by
+the host even once an app serves the socket again, so an agent's wait never
+lands on an authority that does not know its subscription. `subscriptions`
+lists the answering authority's own.
+
+This runs as a thread of the daemon, not the separate `agentd` process the
+first draft proposed: it only reads session state and types through the
+input gate, as an agent's own `SendInput` would, and a panic in it ends the
+thread, not the daemon.
 
 ### Phase 4: spawning and tasks
 
@@ -145,6 +165,6 @@ still need.
 - [x] 0: forwards follow master restarts (#107).
 - [x] 1: agent socket and relay.
 - [x] 2: session commands in the host.
-- [ ] 3: agentd: monitors and waits.
+- [x] 3: monitors and wake lines in the host.
 - [ ] 4: spawn and tasks.
 - [ ] 5: cleanup.

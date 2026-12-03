@@ -27,9 +27,11 @@ const KIND: &str = "cherry.kind";
 const AGENT: &str = "cherry.agent";
 const COMMAND: &str = "cherry.command";
 const PROJECT: &str = "cherry.project";
+/// The orchestrator tab a worker the host spawned belongs to.
+pub(crate) const PARENT: &str = "cherry.parent";
 
 /// Seconds from the Unix epoch to 2001-01-01, the app's date reference.
-const REFERENCE_DATE: f64 = 978_307_200.0;
+pub(crate) const REFERENCE_DATE: f64 = 978_307_200.0;
 /// Between typed text and its Enter, as the app types them.
 const ENTER_DELAY: Duration = Duration::from_millis(150);
 const POLL: Duration = Duration::from_millis(50);
@@ -39,7 +41,31 @@ const TURN_START_GRACE: Duration = Duration::from_secs(4);
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The commands the host answers; the rest need the app.
-pub const COMMANDS: [&str; 7] = ["ls", "show", "read", "wait", "send", "keys", "whoami"];
+pub const COMMANDS: [&str; 11] = [
+    "ls",
+    "show",
+    "read",
+    "wait",
+    "send",
+    "keys",
+    "whoami",
+    "subscribe",
+    "events",
+    "unsubscribe",
+    "subscriptions",
+];
+
+/// Whether the command names something the host made (a subscription), so
+/// that the host answers it even while an app serves the socket.
+pub fn names_host_state(invocation: &Invocation) -> bool {
+    let words = words(&invocation.arguments);
+    match words.positionals.as_slice() {
+        [command, id, ..] if command == "events" || command == "unsubscribe" => {
+            crate::agent_monitors::is_host_subscription(id)
+        }
+        _ => false,
+    }
+}
 
 /// A `runCommand` request, as far as the host reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,14 +161,14 @@ impl Outcome {
 }
 
 /// A tool error: its code and message.
-struct Refusal(&'static str, String);
+pub(crate) struct Refusal(pub(crate) &'static str, pub(crate) String);
 
-type Answer = Result<Value, Refusal>;
+pub(crate) type Answer = Result<Value, Refusal>;
 
 /// The words of a command: positionals and `--flag value` pairs.
-struct Words {
-    positionals: Vec<String>,
-    flags: HashMap<String, String>,
+pub(crate) struct Words {
+    pub(crate) positionals: Vec<String>,
+    pub(crate) flags: HashMap<String, String>,
     json: bool,
 }
 
@@ -195,7 +221,7 @@ fn is_switch(flag: &str) -> bool {
 }
 
 impl Words {
-    fn number(&self, names: &[&str]) -> Result<Option<u64>, Outcome> {
+    pub(crate) fn number(&self, names: &[&str]) -> Result<Option<u64>, Outcome> {
         for name in names {
             if let Some(value) = self.flags.get(*name) {
                 return value.parse().map(Some).map_err(|_| {
@@ -206,7 +232,7 @@ impl Words {
         Ok(None)
     }
 
-    fn switch(&self, names: &[&str], default: bool) -> bool {
+    pub(crate) fn switch(&self, names: &[&str], default: bool) -> bool {
         names
             .iter()
             .find_map(|name| self.flags.get(*name))
@@ -223,11 +249,11 @@ pub struct Caller<'a> {
 }
 
 /// The answer line for a command `answers` accepted.
-pub fn answer(host: &Host, caller: &Caller, invocation: &Invocation) -> String {
+pub fn answer(host: &Arc<Host>, caller: &Caller, invocation: &Invocation) -> String {
     run(host, caller, invocation).line()
 }
 
-fn run(host: &Host, caller: &Caller, invocation: &Invocation) -> Outcome {
+fn run(host: &Arc<Host>, caller: &Caller, invocation: &Invocation) -> Outcome {
     let words = words(&invocation.arguments);
     let Some((command, positionals)) = words.positionals.split_first() else {
         return Outcome::usage("No command.", "cherry COMMAND");
@@ -285,6 +311,15 @@ fn run(host: &Host, caller: &Caller, invocation: &Invocation) -> Outcome {
             tabs.find(Some(target)).and_then(|tab| press(&tab, bytes))
         }
         "whoami" => Ok(whoami(&tabs, caller)),
+        "subscribe" | "events" | "unsubscribe" | "subscriptions" => crate::agent_monitors::run(
+            host,
+            caller.owner,
+            caller.session.as_deref(),
+            &tabs,
+            command,
+            positionals,
+            &words,
+        ),
         other => Err(Refusal(
             "cherry_unreachable",
             format!("`cherry {other}` needs Cherry, which is not connected."),
@@ -303,23 +338,23 @@ fn run(host: &Host, caller: &Caller, invocation: &Invocation) -> Outcome {
 }
 
 /// The tabs a caller reaches: sessions of the socket's owner with a tab.
-struct Tabs {
-    all: Vec<Tab>,
+pub(crate) struct Tabs {
+    pub(crate) all: Vec<Tab>,
     /// The caller's own tab, when it runs in one.
-    own: Option<Tab>,
+    pub(crate) own: Option<Tab>,
     /// The project the caller works in: its tab's, or `--project-root`.
-    project: Option<String>,
+    pub(crate) project: Option<String>,
 }
 
 #[derive(Clone)]
-struct Tab {
-    id: String,
-    info: SessionInfo,
-    session: Arc<Session>,
+pub(crate) struct Tab {
+    pub(crate) id: String,
+    pub(crate) info: SessionInfo,
+    pub(crate) session: Arc<Session>,
 }
 
 impl Tab {
-    fn kind(&self) -> &str {
+    pub(crate) fn kind(&self) -> &str {
         self.info
             .tags
             .get(KIND)
@@ -327,7 +362,7 @@ impl Tab {
             .unwrap_or("terminal")
     }
 
-    fn is_agent(&self) -> bool {
+    pub(crate) fn is_agent(&self) -> bool {
         self.kind() == "agent"
     }
 
@@ -335,15 +370,15 @@ impl Tab {
         self.info.tags.get(PROJECT).map(String::as_str)
     }
 
-    fn output(&self) -> u64 {
+    pub(crate) fn output(&self) -> u64 {
         self.session.output.load(Ordering::SeqCst)
     }
 
-    fn refresh(&mut self) {
+    pub(crate) fn refresh(&mut self) {
         self.info = self.session.snapshot_info();
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         if !self.info.name.is_empty() {
             return self.info.name.clone();
         }
@@ -390,7 +425,7 @@ impl Tabs {
         Self { all, own, project }
     }
 
-    fn in_project(&self) -> impl Iterator<Item = &Tab> {
+    pub(crate) fn in_project(&self) -> impl Iterator<Item = &Tab> {
         self.all
             .iter()
             .filter(|tab| match (&self.project, tab.project()) {
@@ -402,7 +437,7 @@ impl Tabs {
 
     /// A tab by ID (any of the owner's, or a unique prefix of 8 or more),
     /// by name (in the caller's project first), or the caller's own.
-    fn find(&self, selector: Option<&String>) -> Result<Tab, Refusal> {
+    pub(crate) fn find(&self, selector: Option<&String>) -> Result<Tab, Refusal> {
         let Some(selector) = selector else {
             return self.own.clone().ok_or_else(|| {
                 Refusal(
@@ -487,13 +522,13 @@ impl Tabs {
 }
 
 /// The program's own status record, the root one.
-fn root_status(info: &SessionInfo) -> Option<&ProgramStatus> {
+pub(crate) fn root_status(info: &SessionInfo) -> Option<&ProgramStatus> {
     info.program_status
         .iter()
         .find(|record| record.id.is_empty())
 }
 
-fn activity(info: &SessionInfo) -> &'static str {
+pub(crate) fn activity(info: &SessionInfo) -> &'static str {
     match root_status(info) {
         None => "unknown",
         Some(record) => match record.state {
@@ -509,7 +544,7 @@ fn activity(info: &SessionInfo) -> &'static str {
     }
 }
 
-fn state(info: &SessionInfo) -> String {
+pub(crate) fn state(info: &SessionInfo) -> String {
     match info.state {
         SessionState::Running => "live".into(),
         SessionState::Exited => match info.exit_code {
@@ -528,7 +563,7 @@ fn command_line(info: &SessionInfo) -> String {
 }
 
 /// A `ProcessSummary` as the app encodes it, for what the host knows.
-fn summary(tab: &Tab, line_count: Option<usize>) -> Value {
+pub(crate) fn summary(tab: &Tab, line_count: Option<usize>) -> Value {
     let info = &tab.info;
     let mut process = Map::new();
     let running = info.state == SessionState::Running;
@@ -602,7 +637,7 @@ fn list(tabs: &Tabs, words: &Words) -> Answer {
 }
 
 /// The session's text: its history and screen, one line each.
-fn screen_lines(tab: &Tab) -> Result<(Vec<String>, bool), Refusal> {
+pub(crate) fn screen_lines(tab: &Tab) -> Result<(Vec<String>, bool), Refusal> {
     let (reply, replied) = mpsc::sync_channel(1);
     let unreadable = || {
         Refusal(
@@ -656,7 +691,7 @@ fn read(tab: &Tab, words: &Words, default_limit: Option<u64>) -> Answer {
     output(tab, limit, start.map(|start| start as usize))
 }
 
-fn output(tab: &Tab, limit: usize, start: Option<usize>) -> Answer {
+pub(crate) fn output(tab: &Tab, limit: usize, start: Option<usize>) -> Answer {
     let version = tab.output();
     let (lines, alternate) = screen_lines(tab)?;
     let total = lines.len();
@@ -679,19 +714,19 @@ fn output(tab: &Tab, limit: usize, start: Option<usize>) -> Answer {
 /// What the host typed into a session last: the output offset then, when,
 /// and whether its agent was at work.
 #[derive(Clone, Copy)]
-struct Typed {
-    output: u64,
-    at: Instant,
-    agent_was_working: bool,
+pub(crate) struct Typed {
+    pub(crate) output: u64,
+    pub(crate) at: Instant,
+    pub(crate) agent_was_working: bool,
 }
 
-fn typed() -> &'static Mutex<HashMap<String, Typed>> {
+pub(crate) fn typed() -> &'static Mutex<HashMap<String, Typed>> {
     static TYPED: OnceLock<Mutex<HashMap<String, Typed>>> = OnceLock::new();
     TYPED.get_or_init(Default::default)
 }
 
 /// One typist per session: two commands' lines never interleave.
-fn typing_lock(session: &str) -> Arc<Mutex<()>> {
+pub(crate) fn typing_lock(session: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     let mut locks = LOCKS
         .get_or_init(Default::default)
@@ -702,7 +737,7 @@ fn typing_lock(session: &str) -> Arc<Mutex<()>> {
 }
 
 /// Writes to a session's terminal as `SendInput` does, within its input gate.
-fn type_bytes(tab: &Tab, data: &[u8]) -> Result<(), Refusal> {
+pub(crate) fn type_bytes(tab: &Tab, data: &[u8]) -> Result<(), Refusal> {
     let session = &tab.session;
     let not_running = || {
         Refusal(
@@ -729,6 +764,29 @@ fn type_bytes(tab: &Tab, data: &[u8]) -> Result<(), Refusal> {
         session.input.release(data.len());
         return Err(not_running());
     }
+    Ok(())
+}
+
+/// Types a line of Cherry's (a wake line) into an agent: its text, then
+/// Enter on its own, under the tab's typing lock.
+pub(crate) fn type_cherry_line(tab: &Tab, text: &str) -> Result<(), Refusal> {
+    let mut tab = tab.clone();
+    let lock = typing_lock(&tab.info.id);
+    let _typing = lock.lock().unwrap_or_else(|e| e.into_inner());
+    tab.refresh();
+    refuse_blocked(&tab)?;
+    let before = Typed {
+        output: tab.output(),
+        at: Instant::now(),
+        agent_was_working: activity(&tab.info) == "working",
+    };
+    type_bytes(&tab, text.as_bytes())?;
+    thread::sleep(ENTER_DELAY);
+    type_bytes(&tab, b"\r")?;
+    typed()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(tab.info.id.clone(), before);
     Ok(())
 }
 

@@ -478,6 +478,14 @@ impl AgentSockets {
         }
     }
 
+    /// The owner and Mac of the binding of `directory`.
+    fn binding_owner(&self, directory: &str) -> Option<(String, String)> {
+        self.lock()
+            .bindings
+            .get(directory)
+            .map(|binding| (binding.saved.owner.clone(), binding.saved.machine.clone()))
+    }
+
     fn still_bound(&self, directory: &str, generation: u64) -> bool {
         self.lock()
             .bindings
@@ -633,13 +641,26 @@ fn listen(
 /// own for the commands it answers (`agent_commands`), else "not
 /// connected".
 fn answer_or_relay(
-    host: &Host,
+    host: &Arc<Host>,
     directory: &str,
     path: &Path,
     session: Option<String>,
     line: String,
 ) -> String {
     let invocation = agent_commands::invocation(&line);
+    if let Some(invocation) = invocation
+        .as_ref()
+        .filter(|invocation| agent_commands::names_host_state(invocation))
+    {
+        if let Some((owner, machine)) = host.agents.binding_owner(directory) {
+            let caller = agent_commands::Caller {
+                owner: &owner,
+                machine: &machine,
+                session,
+            };
+            return agent_commands::answer(host, &caller, invocation);
+        }
+    }
     match host.agents.relay(directory, path, session.clone(), line) {
         Ok(answer) => answer,
         Err((owner, machine)) => match invocation {
@@ -657,7 +678,7 @@ fn answer_or_relay(
 }
 
 /// One agent connection: its request line, then the answer line.
-fn serve_agent(host: &Host, stream: UnixStream, directory: &str, path: &Path) {
+fn serve_agent(host: &Arc<Host>, stream: UnixStream, directory: &str, path: &Path) {
     let _ = stream.set_nonblocking(false);
     if cherry_protocol::verify_peer(&stream).is_err() {
         return;

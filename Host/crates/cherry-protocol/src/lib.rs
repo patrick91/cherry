@@ -673,12 +673,17 @@ pub enum ClientMessage {
     /// connection each request an agent makes on it
     /// (`ServerMessage::AgentRequest`) while it is open. `owner` is the
     /// serving app's session owner, `machine` its Mac's name (what an agent
-    /// is told while no app serves the socket). Answered `ServingAgents`;
+    /// is told while no app serves the socket). `agents` are the app's
+    /// agents as it would launch them in a new tab of this Mac, which the
+    /// host starts for `cherry spawn agent` while no app serves the socket
+    /// (an older app sends none). Answered `ServingAgents`;
     /// `Error{unsupported_operation}` from an older host.
     ServeAgents {
         owner: String,
         machine: String,
         directory: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        agents: Vec<AgentTemplate>,
     },
     /// The answer line to an `AgentRequest`, written to the agent as it is.
     /// Answered `Ok` (also when the agent is gone).
@@ -695,6 +700,20 @@ pub enum ClientMessage {
 
 /// The longest agent request or answer line (`AgentRequest`, `AgentAnswer`),
 /// as a device's control listener took.
+/// An agent the app launches (`ClientMessage::ServeAgents`): its launch for
+/// a new tab, as the app's `Create` would send it, made for the tab
+/// `placeholder` (a UUID) in a directory of its own. The host replaces
+/// `placeholder` everywhere in `command` and `env` with the new tab's ID.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentTemplate {
+    /// As the user configured it (`Claude`); matched without case.
+    pub name: String,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub placeholder: String,
+}
+
 pub const MAX_AGENT_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Whether `directory` can name an agent socket's directory

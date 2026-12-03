@@ -1487,8 +1487,13 @@ final class HostControl: ObservableObject {
     /// send this connection the requests made on it; its path. Only for
     /// this connection: ask again after a reconnect. Throws
     /// `.rejected(unsupported_operation)` from a host that has none.
-    func serveAgents(owner: String, machine: String, directory: String) async throws -> String {
-        switch try await request(.serveAgents(owner: owner, machine: machine, directory: directory)) {
+    func serveAgents(
+        owner: String,
+        machine: String,
+        directory: String,
+        agents: [HostAgentTemplate] = []
+    ) async throws -> String {
+        switch try await request(.serveAgents(owner: owner, machine: machine, directory: directory, agents: agents)) {
         case .servingAgents(let socket): return socket
         case let other: throw Self.unexpected(other)
         }

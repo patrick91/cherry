@@ -86,6 +86,7 @@ impl App {
             owner: "Cherry@test".into(),
             machine: "Laptop".into(),
             directory: directory.into(),
+            agents: Vec::new(),
         }) {
             ServerMessage::ServingAgents { socket } => PathBuf::from(socket),
             other => panic!("expected ServingAgents, got {other:?}"),
@@ -230,6 +231,7 @@ fn an_agent_socket_needs_a_cherry_directory_name_and_keeps_away_from_a_live_list
             owner: "Cherry@test".into(),
             machine: "Laptop".into(),
             directory: bad.into(),
+            agents: Vec::new(),
         });
         assert!(
             matches!(reply, ServerMessage::Error { .. }),
@@ -251,6 +253,7 @@ fn an_agent_socket_needs_a_cherry_directory_name_and_keeps_away_from_a_live_list
         owner: "Cherry@test".into(),
         machine: "Laptop".into(),
         directory: directory.clone(),
+        agents: Vec::new(),
     });
     assert!(
         matches!(reply, ServerMessage::Error { ref message, .. } if message.contains("already listens")),
@@ -432,7 +435,7 @@ fn with_no_app_the_host_answers_the_session_commands_itself() {
     );
     let theirs = run_command(&socket, &["show", "theirs"], None);
     assert_eq!(theirs["exitCode"], 1, "another owner's tab: {theirs}");
-    let spawn = ask(&socket, &command_line(&["spawn", "agent", "x"], None));
+    let spawn = ask(&socket, &command_line(&["todo", "ls"], None));
     assert_eq!(error_code(&spawn), "cherry_unreachable");
     end_sessions(&host.dir().join("host.sock"));
 }
@@ -532,4 +535,108 @@ fn with_no_app_the_host_keeps_monitors_and_wakes_an_idle_subscriber() {
     let removed = run_command(&socket, &["unsubscribe", &id], None);
     assert_eq!(removed["removed"], true);
     end_sessions(&host.dir().join("host.sock"));
+}
+
+/// A worker agent: it takes the kickoff, fetches its task and reports, as
+/// an agent's `cherry` would.
+const WORKER: &str = r##"use IO::Socket::UNIX; $| = 1;
+sub ask { my ($req) = @_; my $s = IO::Socket::UNIX->new(Peer => $ENV{CHERRY_CONTROL_SOCKET}) or die "connect: $!"; print $s "$req\n"; my $a = <$s>; return $a; }
+print "tab $ENV{MY_TAB}\nready> ";
+my $line = <STDIN>;
+print "kicked: ", ($line =~ /^You are Cherry task task-h/ ? "yes" : "no"), "\n";
+my $mine = ask('{"runCommand":{"_0":{"arguments":["task","mine"]}}}');
+print "mine: ", ($mine =~ /list the files/ ? "brief" : $mine), "\n";
+my $r = ask('{"runCommand":{"_0":{"arguments":["task","report"],"standardInput":"{\"value\":{\"ok\":true},\"status\":\"ok\",\"summary\":\"done\"}"}}}');
+print "report: ", ($r =~ /reported/ ? "ok" : $r), "\n";
+sleep 60;
+"##;
+
+#[test]
+fn with_no_app_the_host_spawns_a_worker_from_the_apps_template_and_keeps_its_task() {
+    let host = Host::new();
+    let directory = directory_name();
+    let placeholder = "00000000-0000-4000-8000-000000000000";
+    let socket = {
+        let mut app = App::connect(&host);
+        match app.call(ClientMessage::ServeAgents {
+            owner: "Cherry@test".into(),
+            machine: "Laptop".into(),
+            directory: directory.clone(),
+            agents: vec![AgentTemplate {
+                name: "Worker".into(),
+                command: vec!["/usr/bin/perl".into(), "-e".into(), WORKER.into()],
+                env: [("MY_TAB".to_string(), placeholder.to_string())].into(),
+                placeholder: placeholder.into(),
+            }],
+        }) {
+            ServerMessage::ServingAgents { socket } => PathBuf::from(socket),
+            other => panic!("{other:?}"),
+        }
+    };
+    wait_for("the app's connection to close", || {
+        ask(&socket, "{}").contains("is not connected")
+    });
+
+    let unknown = run_command(&socket, &["spawn", "agent", "Nobody", "--task", "x"], None);
+    assert_eq!(unknown["exitCode"], 1);
+    assert!(unknown["standardError"]
+        .as_str()
+        .unwrap()
+        .starts_with("agent_not_found:"));
+
+    let spawned = run_command(
+        &socket,
+        &[
+            "spawn",
+            "agent",
+            "worker",
+            "--task",
+            "list the files",
+            "--label",
+            "Files",
+        ],
+        None,
+    );
+    let task = spawned["task_id"].as_str().unwrap().to_string();
+    let run = spawned["run_id"].as_str().unwrap().to_string();
+    let tab = spawned["process"]["id"].as_str().unwrap().to_string();
+    assert!(
+        task.starts_with("task-h") && run.starts_with("run-h"),
+        "{spawned}"
+    );
+    assert_eq!(spawned["process"]["name"], "Files");
+    assert_eq!(spawned["task"]["state"], "queued");
+
+    let waited = run_command(
+        &socket,
+        &["task", "wait", &run, "--until", "all", "--timeout", "40000"],
+        None,
+    );
+    assert_eq!(waited["timed_out"], false, "{waited}");
+    assert_eq!(waited["completed"][0]["state"], "reported", "{waited}");
+    let got = run_command(&socket, &["task", "get", &task], None);
+    assert_eq!(got["result"]["value"]["ok"], true, "{got}");
+    assert_eq!(got["result"]["summary"], "done");
+    let screen = run_command(&socket, &["read", &tab], None);
+    let lines: Vec<&str> = screen["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|line| line.as_str())
+        .collect();
+    assert!(lines.contains(&format!("tab {tab}").as_str()), "{lines:?}");
+    for line in ["kicked: yes", "mine: brief", "report: ok"] {
+        assert!(lines.contains(&line), "{lines:?}");
+    }
+
+    // A new daemon still has the task.
+    end_sessions(&host.dir().join("host.sock"));
+    wait_for("the sessions to end", || host.sessions().is_empty());
+    let mut host = host;
+    host.restart();
+    wait_for("the socket bound again", || {
+        UnixStream::connect(&socket).is_ok()
+    });
+    let got = run_command(&socket, &["task", "get", &task], None);
+    assert_eq!(got["task"]["state"], "reported", "{got}");
 }

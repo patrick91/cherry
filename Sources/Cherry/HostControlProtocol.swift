@@ -368,7 +368,7 @@ enum HostClientMessage: Equatable, Sendable {
     case clearHistory(id: String)
     /// Serve the agent socket `directory` names there
     /// (docs/specs/agent-control-in-host.md): answered `servingAgents`.
-    case serveAgents(owner: String, machine: String, directory: String)
+    case serveAgents(owner: String, machine: String, directory: String, agents: [HostAgentTemplate] = [])
     /// The answer line to an `agentRequest`.
     case agentAnswer(id: UInt64, line: String)
     case stopServingAgents(directory: String)
@@ -401,7 +401,7 @@ struct HostRequest: Encodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case op, req, version, id, name, cwd, command, env, cols, rows, owner, tags, data, scrollback, colors
-        case machine, directory, line
+        case machine, directory, line, agents
         case requestID = "request_id"
         case maxLines = "max_lines"
         case cellWidth = "cell_width"
@@ -447,10 +447,13 @@ struct HostRequest: Encodable, Equatable, Sendable {
             try container.encode(id, forKey: .id)
             try container.encodeIfPresent(name, forKey: .name)
             try container.encodeIfPresent(tags, forKey: .tags)
-        case .serveAgents(let owner, let machine, let directory):
+        case .serveAgents(let owner, let machine, let directory, let agents):
             try container.encode(owner, forKey: .owner)
             try container.encode(machine, forKey: .machine)
             try container.encode(directory, forKey: .directory)
+            if !agents.isEmpty {
+                try container.encode(agents, forKey: .agents)
+            }
         case .agentAnswer(let id, let line):
             try container.encode(id, forKey: .id)
             try container.encode(line, forKey: .line)
@@ -637,6 +640,16 @@ enum HostServerMessage: Equatable, Sendable {
 
 /// An agent's request line the host relays (`ServerMessage::AgentRequest`):
 /// `session` is the host session the agent runs in, when it found one.
+/// An agent the app launches, as a new tab of that Mac would start it
+/// (`ServeAgents`): the host starts it for `cherry spawn agent` while the
+/// app is away, putting the new tab's ID where `placeholder` is.
+struct HostAgentTemplate: Codable, Equatable, Sendable {
+    let name: String
+    let command: [String]
+    let env: [String: String]
+    let placeholder: String
+}
+
 struct HostAgentRequest: Equatable, Sendable {
     var id: UInt64
     var socket: String

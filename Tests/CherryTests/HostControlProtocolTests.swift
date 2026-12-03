@@ -627,3 +627,24 @@ private func decode(_ text: String) throws -> HostResponse {
     // Never 0 or negative: the host takes at least one line.
     #expect(try body(of: HostRequest(req: 5, message: .screen(id: "s", scrollback: false, maxLines: 0)))["max_lines"] as? Int == 1)
 }
+
+@Test func HostControlSendsTheAgentsTheHostStartsWhileTheAppIsAway() throws {
+    let plain = HostRequest(req: 3, message: .serveAgents(owner: "Cherry@x", machine: "Laptop", directory: "cherry-mcp-ab"))
+    #expect(try body(of: plain) == (try json(#"{"op":"serve_agents","req":3,"owner":"Cherry@x","machine":"Laptop","directory":"cherry-mcp-ab"}"#)))
+    let template = HostAgentTemplate(
+        name: "Claude",
+        command: ["/bin/zsh", "-l", "-c", "claude"],
+        env: ["CHERRY_PROCESS_ID": RemoteDeviceStore.agentTemplatePlaceholder],
+        placeholder: RemoteDeviceStore.agentTemplatePlaceholder
+    )
+    let withAgents = HostRequest(
+        req: 4,
+        message: .serveAgents(owner: "Cherry@x", machine: "Laptop", directory: "cherry-mcp-ab", agents: [template])
+    )
+    #expect(try body(of: withAgents) == (try json("""
+    {"op":"serve_agents","req":4,"owner":"Cherry@x","machine":"Laptop","directory":"cherry-mcp-ab",
+     "agents":[{"name":"Claude","command":["/bin/zsh","-l","-c","claude"],
+                "env":{"CHERRY_PROCESS_ID":"\(RemoteDeviceStore.agentTemplatePlaceholder)"},
+                "placeholder":"\(RemoteDeviceStore.agentTemplatePlaceholder)"}]}
+    """)))
+}

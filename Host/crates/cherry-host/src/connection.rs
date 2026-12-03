@@ -348,6 +348,7 @@ fn run(mut stream: UnixStream, host: &Arc<Host>) -> Result<()> {
     if connection.subscribed {
         host.unsubscribe(connection.lease);
     }
+    host.agents.connection_closed(connection.lease);
     // An attachment still held here ended abnormally: its unsent input is
     // discarded. A voluntary detach already went through the worker.
     connection.cancelled.store(true, Ordering::SeqCst);
@@ -617,6 +618,34 @@ impl Connection {
                 ServerMessage::Ok
             }
             ClientMessage::Ping => ServerMessage::Pong,
+            ClientMessage::ServeAgents {
+                owner,
+                machine,
+                directory,
+            } => ServerMessage::ServingAgents {
+                socket: self.host.agents.serve(
+                    &self.host,
+                    self.lease,
+                    &self.outbox,
+                    owner,
+                    machine,
+                    directory,
+                )?,
+            },
+            ClientMessage::AgentAnswer { id, line } => {
+                if line.len() > cherry_protocol::MAX_AGENT_LINE_BYTES {
+                    bail!(
+                        "an agent's answer is at most {} bytes",
+                        cherry_protocol::MAX_AGENT_LINE_BYTES
+                    );
+                }
+                self.host.agents.answer(id, line);
+                ServerMessage::Ok
+            }
+            ClientMessage::StopServingAgents { directory } => {
+                self.host.agents.stop_serving(&self.host, &directory);
+                ServerMessage::Ok
+            }
             ClientMessage::Status => ServerMessage::Status {
                 status: self.host.status(),
             },

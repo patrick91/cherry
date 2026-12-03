@@ -261,6 +261,110 @@ private func readFile(_ url: URL) -> String {
     await cleanUp()
 }
 
+// MARK: - The agent socket the device's host serves
+
+/// docs/specs/agent-control-in-host.md, phase 1: the device's own host binds
+/// the agent socket its tabs name and relays their requests over the app's
+/// control connection, with no SSH forward; with no app serving it, an agent
+/// is told at once that Cherry is not connected.
+@Test(.enabled(if: mcpRealHostEnabled))
+@MainActor func RemoteDeviceRealHostAgentInADeviceTabUsesTheSocketItsHostServes() async throws {
+    let cli = try builtCherryCLI()
+    let mac = try FakeRemoteMac(name: "agentmac")
+    let tokens = RemoteMCPTokens(key: SymmetricKey(size: .bits256))
+    let directory = RemoteMCPPaths.directoryName(installationID: mac.installationID, deviceID: mac.deviceID)
+    let remoteSocket = try #require(RemoteMCPPaths.remoteSocket(
+        temporaryDirectory: try userTemporaryDirectory(), installationID: mac.installationID, deviceID: mac.deviceID
+    ))
+    let launch = RemoteMCPLaunch(
+        deviceID: mac.deviceID, socketPath: remoteSocket, cliPath: cli.path, controlMachine: "Laptop", tokens: tokens
+    )
+    let control = mac.makeControl()
+    // The app's connection that serves the agents: one of its own, so it
+    // can go while the tab's stays.
+    let serving = mac.makeControl()
+    let lease = serving.retain()
+    let hosting = PersistentHostSessions.remote(
+        profile: .remote(host: mac.host, displayName: "Studio", machineNames: []) { RemoteLaunchSpec.Device(mcp: launch) },
+        installationID: mac.installationID,
+        remoteShell: "/bin/bash",
+        control: { control },
+        installationUnavailableReason: { nil },
+        status: PersistentSessionsStatus(),
+        instanceLock: nil,
+        terminalColors: { nil },
+        configuration: FakeRemoteMac.fastConfiguration
+    )
+    let workspace = TerminalWorkspace(
+        projectRoot: mac.projectKey, createInitialSession: false,
+        backendPolicy: .remote(hosting, settings: { .defaults }, hostReconnects: nil)
+    )
+    let defaultsName = "CherryTests.RemoteAgentSocket.\(UUID().uuidString)"
+    let defaults = try #require(UserDefaults(suiteName: defaultsName))
+    let socket = URL(fileURLWithPath: "/tmp/cherry-control-\(UUID().uuidString.prefix(8))/control.sock")
+    let server = CherryControlServer(workspace: workspace, socketURL: socket, agentSettings: AgentSettings(defaults: defaults))
+    server.mcpTokens = tokens
+    let remoteDirectory = (remoteSocket as NSString).deletingLastPathComponent
+    func cleanUp() async {
+        try? await control.stopServingAgents(directory: directory)
+        serving.shutdown()
+        server.stop()
+        workspace.closeAllSessions(intent: .windowClosedEndingSessions)
+        lease.release()
+        defaults.removePersistentDomain(forName: defaultsName)
+        try? FileManager.default.removeItem(at: socket.deletingLastPathComponent())
+        try? FileManager.default.removeItem(atPath: remoteDirectory)
+        await mac.tearDown()
+    }
+    do {
+        server.start()
+        serving.agentRequestHandler = { request in
+            await server.answerRelayedAgentRequest(request.line, deviceID: mac.deviceID, hostSession: request.session)
+        }
+        let served = try await serving.serveAgents(owner: "Cherry@test", machine: "Laptop", directory: directory)
+        #expect(served == remoteSocket)
+
+        let tab = workspace.addSession(title: "Agent")
+        try await mac.waitFor("the tab's session there") { tab.remoteProgramProcessID != nil }
+        let home = mac.home
+        func runThere(_ line: String, name: String) async throws -> (status: String, output: String) {
+            let statusFile = home.appendingPathComponent("\(name).status")
+            try await tab.sendControlInput(Data("\(line) > \"$HOME/\(name).out\" 2>&1; echo $? > \"$HOME/\(name).status\"\n".utf8), raw: false)
+            try await mac.waitFor("\(name) there", timeout: 30) { !readFile(statusFile).isEmpty }
+            return (readFile(statusFile).trimmingCharacters(in: .whitespacesAndNewlines), readFile(home.appendingPathComponent("\(name).out")))
+        }
+        let variables = try await runThere("env | grep -E '^CHERRY_CONTROL_SOCKET='", name: "env")
+        #expect(variables.output.contains("CHERRY_CONTROL_SOCKET=\(remoteSocket)\n"))
+
+        // Answered by the app through the host: no forward, no master.
+        let listed = try await runThere("\"$CHERRY_CLI\" tool list_processes", name: "list")
+        #expect(listed.status == "0", "\(listed.output)")
+        #expect(listed.output.contains(tab.id.uuidString))
+        #expect(!FileManager.default.fileExists(atPath: mac.root.appendingPathComponent("forwards").path))
+
+        // A token of another tab, used in this one: refused.
+        let other = workspace.addSession(title: "Other")
+        try await mac.waitFor("the other tab's session there") { other.remoteProgramProcessID != nil }
+        let otherToken = try #require(tokens.currentToken(tabID: other.id, deviceID: mac.deviceID))
+        let borrowed = try await runThere(
+            "CHERRY_MCP_TOKEN=\(otherToken) CHERRY_PROCESS_ID=\(other.id.uuidString) \"$CHERRY_CLI\" tool list_processes", name: "borrowed"
+        )
+        #expect(borrowed.status == "1", "\(borrowed.output)")
+        #expect(borrowed.output.contains("unauthorized"), "\(borrowed.output)")
+
+        // The app's connection gone: the agent is told at once, by the host.
+        serving.agentRequestHandler = nil
+        lease.release()
+        serving.shutdown()
+        let offline = try await runThere("\"$CHERRY_CLI\" tool list_processes", name: "offline")
+        #expect(offline.status == "1")
+        #expect(offline.output.contains("Cherry on Laptop is not connected"), "\(offline.output)")
+    } catch {
+        Issue.record(error)
+    }
+    await cleanUp()
+}
+
 // MARK: - The forward over a real sshd (or the fake Mac)
 
 @Test(.enabled(if: mcpRealHostEnabled))

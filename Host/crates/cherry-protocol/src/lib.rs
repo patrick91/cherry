@@ -666,6 +666,46 @@ pub enum ClientMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tags: Option<BTreeMap<String, String>>,
     },
+    /// Serve the agent socket `directory` names (protocol 7, an app's
+    /// control connection; docs/specs/agent-control-in-host.md): the host
+    /// binds `<per-user temporary directory>/<directory>/control.sock`,
+    /// keeps it bound (saved, for later daemons too), and sends this
+    /// connection each request an agent makes on it
+    /// (`ServerMessage::AgentRequest`) while it is open. `owner` is the
+    /// serving app's session owner, `machine` its Mac's name (what an agent
+    /// is told while no app serves the socket). Answered `ServingAgents`;
+    /// `Error{unsupported_operation}` from an older host.
+    ServeAgents {
+        owner: String,
+        machine: String,
+        directory: String,
+    },
+    /// The answer line to an `AgentRequest`, written to the agent as it is.
+    /// Answered `Ok` (also when the agent is gone).
+    AgentAnswer {
+        id: u64,
+        line: String,
+    },
+    /// Stop serving and remove the agent socket `directory` names (the app
+    /// forgot that Mac). Answered `Ok`.
+    StopServingAgents {
+        directory: String,
+    },
+}
+
+/// The longest agent request or answer line (`AgentRequest`, `AgentAnswer`),
+/// as a device's control listener took.
+pub const MAX_AGENT_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Whether `directory` can name an agent socket's directory
+/// (`ClientMessage::ServeAgents`): `cherry-mcp-` and 1 to 64 lowercase
+/// hexadecimal digits, the name the app gives it
+/// (`RemoteMCPPaths.directoryName`).
+pub fn valid_agent_directory(directory: &str) -> bool {
+    directory.strip_prefix("cherry-mcp-").is_some_and(|hash| {
+        (1..=64).contains(&hash.len())
+            && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 impl ClientMessage {
@@ -837,6 +877,23 @@ pub enum ServerMessage {
     /// The answer to `Status`.
     Status {
         status: HostStatus,
+    },
+    /// The agent socket a `ServeAgents` bound.
+    ServingAgents {
+        socket: String,
+    },
+    /// An agent's request on a socket this connection serves
+    /// (`ClientMessage::ServeAgents`), answered with `AgentAnswer` and the
+    /// same `id`. `line` is the request line as the agent's `cherry` sent it;
+    /// `session` the session the agent's process belongs to, when the host
+    /// found one (its process or an ancestor is a session's program). Sent
+    /// only to a connection that serves agents, never dropped.
+    AgentRequest {
+        id: u64,
+        socket: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        line: String,
     },
 }
 

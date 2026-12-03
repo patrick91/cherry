@@ -366,6 +366,12 @@ enum HostClientMessage: Equatable, Sendable {
     case update(id: String, name: String?, tags: [String: String]?)
     /// Clears the history above the session's screen (v7).
     case clearHistory(id: String)
+    /// Serve the agent socket `directory` names there
+    /// (docs/specs/agent-control-in-host.md): answered `servingAgents`.
+    case serveAgents(owner: String, machine: String, directory: String)
+    /// The answer line to an `agentRequest`.
+    case agentAnswer(id: UInt64, line: String)
+    case stopServingAgents(directory: String)
 
     var op: String {
         switch self {
@@ -381,6 +387,9 @@ enum HostClientMessage: Equatable, Sendable {
         case .screen: "screen"
         case .update: "update"
         case .clearHistory: "clear_history"
+        case .serveAgents: "serve_agents"
+        case .agentAnswer: "agent_answer"
+        case .stopServingAgents: "stop_serving_agents"
         }
     }
 }
@@ -392,6 +401,7 @@ struct HostRequest: Encodable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case op, req, version, id, name, cwd, command, env, cols, rows, owner, tags, data, scrollback, colors
+        case machine, directory, line
         case requestID = "request_id"
         case maxLines = "max_lines"
         case cellWidth = "cell_width"
@@ -437,6 +447,15 @@ struct HostRequest: Encodable, Equatable, Sendable {
             try container.encode(id, forKey: .id)
             try container.encodeIfPresent(name, forKey: .name)
             try container.encodeIfPresent(tags, forKey: .tags)
+        case .serveAgents(let owner, let machine, let directory):
+            try container.encode(owner, forKey: .owner)
+            try container.encode(machine, forKey: .machine)
+            try container.encode(directory, forKey: .directory)
+        case .agentAnswer(let id, let line):
+            try container.encode(id, forKey: .id)
+            try container.encode(line, forKey: .line)
+        case .stopServingAgents(let directory):
+            try container.encode(directory, forKey: .directory)
         }
     }
 }
@@ -606,10 +625,23 @@ enum HostServerMessage: Equatable, Sendable {
     /// An event of a kind this version does not know.
     case unknownEvent(kind: String)
     case screenText(HostScreenText)
+    /// The agent socket `serveAgents` bound there.
+    case servingAgents(socket: String)
+    /// An agent's request on a socket this connection serves.
+    case agentRequest(HostAgentRequest)
     /// A message a control connection does not expect (attachment traffic,
     /// binary frames included, named `HostBinaryFrame.name(ofKind:)`) or
     /// does not know.
     case other(type: String)
+}
+
+/// An agent's request line the host relays (`ServerMessage::AgentRequest`):
+/// `session` is the host session the agent runs in, when it found one.
+struct HostAgentRequest: Equatable, Sendable {
+    var id: UInt64
+    var socket: String
+    var session: String?
+    var line: String
 }
 
 /// A reply or event frame: the message and, on a direct reply, the `req` of
@@ -622,6 +654,7 @@ struct HostResponse: Equatable, Sendable {
 extension HostResponse: Codable {
     private enum CodingKeys: String, CodingKey {
         case type, req, version, session, sessions, code, message, event
+        case socket, id, line
         case hostID = "host_id"
     }
 
@@ -656,6 +689,15 @@ extension HostResponse: Codable {
             }
         case "screen_text":
             message = .screenText(try HostScreenText(from: decoder))
+        case "serving_agents":
+            message = .servingAgents(socket: try container.decode(String.self, forKey: .socket))
+        case "agent_request":
+            message = .agentRequest(HostAgentRequest(
+                id: try container.decode(UInt64.self, forKey: .id),
+                socket: try container.decode(String.self, forKey: .socket),
+                session: try container.decodeIfPresent(String.self, forKey: .session),
+                line: try container.decode(String.self, forKey: .line)
+            ))
         default:
             message = .other(type: type)
         }
@@ -692,6 +734,15 @@ extension HostResponse: Codable {
         case .screenText(let screen):
             try container.encode("screen_text", forKey: .type)
             try screen.encode(to: encoder)
+        case .servingAgents(let socket):
+            try container.encode("serving_agents", forKey: .type)
+            try container.encode(socket, forKey: .socket)
+        case .agentRequest(let request):
+            try container.encode("agent_request", forKey: .type)
+            try container.encode(request.id, forKey: .id)
+            try container.encode(request.socket, forKey: .socket)
+            try container.encodeIfPresent(request.session, forKey: .session)
+            try container.encode(request.line, forKey: .line)
         case .other(let type):
             try container.encode(type, forKey: .type)
         }

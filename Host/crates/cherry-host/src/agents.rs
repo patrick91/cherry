@@ -58,6 +58,8 @@ struct Saved {
     directory: String,
     owner: String,
     machine: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    agents: Vec<cherry_protocol::AgentTemplate>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -113,7 +115,7 @@ fn not_connected(machine: &str) -> String {
     error_line(
         "cherry_unreachable",
         &format!(
-            "Cherry on {machine} is not connected to this Mac. Its tabs here keep running, and cherry ls, show, read, wait, send and keys still work for them; ask again once Cherry on {machine} reconnects."
+            "Cherry on {machine} is not connected to this Mac. Its tabs here keep running, and cherry ls, show, read, wait, send, keys, subscribe, events, spawn agent and task still work for them; ask again once Cherry on {machine} reconnects."
         ),
     )
 }
@@ -324,6 +326,7 @@ impl AgentSockets {
 
     /// Binds the sockets an earlier daemon saved (at start).
     pub fn restore(host: &Arc<Host>) {
+        crate::agent_tasks::restore(host);
         let path = Self::state_file(host);
         let Ok(text) = fs::read(&path) else { return };
         let file: SavedFile = match serde_json::from_slice(&text) {
@@ -386,6 +389,7 @@ impl AgentSockets {
 
     /// `ServeAgents` on the connection `lease`: binds the socket and sends
     /// this connection its requests from now on.
+    #[allow(clippy::too_many_arguments)]
     pub fn serve(
         &self,
         host: &Arc<Host>,
@@ -394,6 +398,7 @@ impl AgentSockets {
         owner: String,
         machine: String,
         directory: String,
+        agents: Vec<cherry_protocol::AgentTemplate>,
     ) -> Result<String> {
         if !cherry_protocol::valid_agent_directory(&directory) {
             bail!("an agent socket's directory is cherry-mcp- and up to 64 hexadecimal digits");
@@ -407,6 +412,7 @@ impl AgentSockets {
                 directory: directory.clone(),
                 owner,
                 machine,
+                agents,
             },
             Duration::ZERO,
         )?;
@@ -484,6 +490,15 @@ impl AgentSockets {
             .bindings
             .get(directory)
             .map(|binding| (binding.saved.owner.clone(), binding.saved.machine.clone()))
+    }
+
+    /// The agents the app that asked for `directory` launches.
+    pub(crate) fn templates(&self, directory: &str) -> Vec<cherry_protocol::AgentTemplate> {
+        self.lock()
+            .bindings
+            .get(directory)
+            .map(|binding| binding.saved.agents.clone())
+            .unwrap_or_default()
     }
 
     fn still_bound(&self, directory: &str, generation: u64) -> bool {
@@ -650,13 +665,17 @@ fn answer_or_relay(
     let invocation = agent_commands::invocation(&line);
     if let Some(invocation) = invocation
         .as_ref()
-        .filter(|invocation| agent_commands::names_host_state(invocation))
+        .filter(|invocation| agent_commands::names_host_state(host, invocation, session.as_deref()))
     {
         if let Some((owner, machine)) = host.agents.binding_owner(directory) {
+            let templates = host.agents.templates(directory);
+            let socket = path.to_string_lossy();
             let caller = agent_commands::Caller {
                 owner: &owner,
                 machine: &machine,
                 session,
+                socket: &socket,
+                templates: &templates,
             };
             return agent_commands::answer(host, &caller, invocation);
         }
@@ -665,10 +684,14 @@ fn answer_or_relay(
         Ok(answer) => answer,
         Err((owner, machine)) => match invocation {
             Some(invocation) if !owner.is_empty() && agent_commands::answers(&invocation) => {
+                let templates = host.agents.templates(directory);
+                let socket = path.to_string_lossy();
                 let caller = agent_commands::Caller {
                     owner: &owner,
                     machine: &machine,
                     session,
+                    socket: &socket,
+                    templates: &templates,
                 };
                 agent_commands::answer(host, &caller, &invocation)
             }

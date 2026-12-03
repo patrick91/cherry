@@ -622,6 +622,7 @@ impl Connection {
                 owner,
                 machine,
                 directory,
+                agents,
             } => ServerMessage::ServingAgents {
                 socket: self.host.agents.serve(
                     &self.host,
@@ -630,6 +631,7 @@ impl Connection {
                     owner,
                     machine,
                     directory,
+                    agents,
                 )?,
             },
             ClientMessage::AgentAnswer { id, line } => {
@@ -950,23 +952,6 @@ impl Connection {
     }
 
     /// The existing session for a retried request, if any.
-    fn receipt(&self, request_id: &str, fingerprint: &str) -> Result<Option<ServerMessage>> {
-        let mut registry = self.host.registry();
-        let Some((previous, id)) = registry.receipts.get(request_id) else {
-            return Ok(None);
-        };
-        if previous != fingerprint {
-            bail!("request_id already used with a different launch");
-        }
-        let id = id.to_string();
-        let session = registry.sessions.get(&id).context(
-            "the session from this request was removed; use a new request_id for a new session",
-        )?;
-        Ok(Some(ServerMessage::Created {
-            session: session.snapshot_info(),
-        }))
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn create(
         &self,
@@ -982,80 +967,119 @@ impl Connection {
         colors: Option<cherry_protocol::TerminalColors>,
         cell: Option<(u32, u32)>,
     ) -> Result<ServerMessage> {
-        Uuid::parse_str(&request_id).context("request_id must be a UUID")?;
-        if name.len() > 256 || cwd.len() > 4096 {
-            bail!("launch description exceeds limit");
-        }
-        if owner
-            .as_ref()
-            .is_some_and(|owner| owner.len() > cherry_protocol::MAX_OWNER_BYTES)
-        {
-            bail!("owner exceeds {} bytes", cherry_protocol::MAX_OWNER_BYTES);
-        }
-        cherry_protocol::check_tags(&tags).map_err(anyhow::Error::msg)?;
-        // The size is attachment state, not part of what was launched: a
-        // retry from a resized terminal is still the same request. So are
-        // the colours (the app's appearance may change between tries), and
-        // the cell size.
-        let fingerprint = serde_json::to_string(&(&name, &cwd, &command, &env, &owner, &tags))?;
-        if let Some(created) = self.receipt(&request_id, &fingerprint)? {
-            return Ok(created);
-        }
-        let env = environment::client_env(env)?;
-        // Resolving the directory can block on a hung filesystem; do it
-        // before taking any lock shared with other clients.
-        let resolved = environment::resolve_cwd(&cwd)?;
-        let pwd = environment::logical_cwd(&cwd, &resolved);
-        // The session must not start with an agent whose client is gone.
-        self.host.prune_agent_link();
-        // A retry of a request whose session a restarted daemon has not
-        // seen again yet must find it.
-        self.host.wait_for_holders(None);
-        let _launch = self.host.launches.lock().unwrap_or_else(|e| e.into_inner());
-        if self.host.stopping.load(Ordering::SeqCst) {
-            bail!("host is shutting down");
-        }
-        if let Some(created) = self.receipt(&request_id, &fingerprint)? {
-            return Ok(created);
-        }
-        if self.host.registry().sessions.len() >= MAX_SESSIONS {
-            bail!("host session limit reached ({MAX_SESSIONS} including exited sessions; remove finished sessions)");
-        }
-        let session = Session::spawn(
-            Launch {
-                name,
-                cwd: resolved,
-                pwd,
-                command,
-                env,
-                cols,
-                rows,
-                owner,
-                tags,
-                agent_link: self.host.agent_link(),
-                colors,
-                cell,
-                receipt: link::Receipt {
-                    request_id: request_id.clone(),
-                    fingerprint: fingerprint.clone(),
-                },
-            },
-            &self.host,
-        )?;
-        let info = session.snapshot_info();
-        {
-            let mut registry = self.host.registry();
-            registry
-                .receipts
-                .insert(request_id, fingerprint, info.id.clone());
-            registry.sessions.insert(info.id.clone(), session.clone());
-        }
-        self.host.publish(SessionEvent::Added {
-            session: info.clone(),
-        });
-        session.start();
-        Ok(ServerMessage::Created { session: info })
+        create(
+            &self.host, request_id, name, cwd, command, env, cols, rows, owner, tags, colors, cell,
+        )
     }
+}
+
+fn receipt(host: &Host, request_id: &str, fingerprint: &str) -> Result<Option<ServerMessage>> {
+    let mut registry = host.registry();
+    let Some((previous, id)) = registry.receipts.get(request_id) else {
+        return Ok(None);
+    };
+    if previous != fingerprint {
+        bail!("request_id already used with a different launch");
+    }
+    let id = id.to_string();
+    let session = registry.sessions.get(&id).context(
+        "the session from this request was removed; use a new request_id for a new session",
+    )?;
+    Ok(Some(ServerMessage::Created {
+        session: session.snapshot_info(),
+    }))
+}
+
+/// Creates a session (`ClientMessage::Create`), for a client or for the
+/// host itself (`cherry spawn agent` while no app serves its agents).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create(
+    host: &Arc<Host>,
+    request_id: String,
+    name: String,
+    cwd: String,
+    command: Vec<String>,
+    env: BTreeMap<String, String>,
+    cols: u16,
+    rows: u16,
+    owner: Option<String>,
+    tags: BTreeMap<String, String>,
+    colors: Option<cherry_protocol::TerminalColors>,
+    cell: Option<(u32, u32)>,
+) -> Result<ServerMessage> {
+    Uuid::parse_str(&request_id).context("request_id must be a UUID")?;
+    if name.len() > 256 || cwd.len() > 4096 {
+        bail!("launch description exceeds limit");
+    }
+    if owner
+        .as_ref()
+        .is_some_and(|owner| owner.len() > cherry_protocol::MAX_OWNER_BYTES)
+    {
+        bail!("owner exceeds {} bytes", cherry_protocol::MAX_OWNER_BYTES);
+    }
+    cherry_protocol::check_tags(&tags).map_err(anyhow::Error::msg)?;
+    // The size is attachment state, not part of what was launched: a
+    // retry from a resized terminal is still the same request. So are
+    // the colours (the app's appearance may change between tries), and
+    // the cell size.
+    let fingerprint = serde_json::to_string(&(&name, &cwd, &command, &env, &owner, &tags))?;
+    if let Some(created) = receipt(host, &request_id, &fingerprint)? {
+        return Ok(created);
+    }
+    let env = environment::client_env(env)?;
+    // Resolving the directory can block on a hung filesystem; do it
+    // before taking any lock shared with other clients.
+    let resolved = environment::resolve_cwd(&cwd)?;
+    let pwd = environment::logical_cwd(&cwd, &resolved);
+    // The session must not start with an agent whose client is gone.
+    host.prune_agent_link();
+    // A retry of a request whose session a restarted daemon has not
+    // seen again yet must find it.
+    host.wait_for_holders(None);
+    let _launch = host.launches.lock().unwrap_or_else(|e| e.into_inner());
+    if host.stopping.load(Ordering::SeqCst) {
+        bail!("host is shutting down");
+    }
+    if let Some(created) = receipt(host, &request_id, &fingerprint)? {
+        return Ok(created);
+    }
+    if host.registry().sessions.len() >= MAX_SESSIONS {
+        bail!("host session limit reached ({MAX_SESSIONS} including exited sessions; remove finished sessions)");
+    }
+    let session = Session::spawn(
+        Launch {
+            name,
+            cwd: resolved,
+            pwd,
+            command,
+            env,
+            cols,
+            rows,
+            owner,
+            tags,
+            agent_link: host.agent_link(),
+            colors,
+            cell,
+            receipt: link::Receipt {
+                request_id: request_id.clone(),
+                fingerprint: fingerprint.clone(),
+            },
+        },
+        host,
+    )?;
+    let info = session.snapshot_info();
+    {
+        let mut registry = host.registry();
+        registry
+            .receipts
+            .insert(request_id, fingerprint, info.id.clone());
+        registry.sessions.insert(info.id.clone(), session.clone());
+    }
+    host.publish(SessionEvent::Added {
+        session: info.clone(),
+    });
+    session.start();
+    Ok(ServerMessage::Created { session: info })
 }
 
 fn unknown_session(id: &str) -> anyhow::Error {

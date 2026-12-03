@@ -154,7 +154,8 @@ final class RemoteDeviceStore: ObservableObject {
         // and reads nothing unless the test gives it its fake Mac's.
         markBuild: RemoteDeviceStore.markBuildOverSSH,
         captureLoginEnvironment: RemoteDeviceStore.captureLoginEnvironmentOverSSH,
-        connectsAgentsAtLaunch: { AgentLaunch.isEnabled() }
+        connectsAgentsAtLaunch: { AgentLaunch.isEnabled() },
+        agentDefinitions: { AgentSettings.shared.agents.filter(\.isLaunchable) }
     )
 
     /// Makes a device's hosting: its profile, and this installation's id
@@ -221,7 +222,8 @@ final class RemoteDeviceStore: ObservableObject {
         },
         markBuild: BuildMarker? = nil,
         captureLoginEnvironment: LoginEnvironmentCapturer? = nil,
-        connectsAgentsAtLaunch: @escaping @MainActor () -> Bool = { false }
+        connectsAgentsAtLaunch: @escaping @MainActor () -> Bool = { false },
+        agentDefinitions: @escaping @MainActor () -> [AgentToolDefinition] = { [] }
     ) {
         self.fileURL = fileURL
         self.canWrite = canWrite
@@ -233,6 +235,7 @@ final class RemoteDeviceStore: ObservableObject {
         self.markBuild = markBuild
         self.captureLoginEnvironment = captureLoginEnvironment
         self.connectsAgentsAtLaunch = connectsAgentsAtLaunch
+        self.agentDefinitions = agentDefinitions
         devices = Self.load(from: fileURL)
         updateRemoteHostPaths()
     }
@@ -494,6 +497,39 @@ final class RemoteDeviceStore: ObservableObject {
     /// it again. Tests turn it off.
     var forwardsMCP = true
 
+    /// The agents Cherry launches, for the templates the device's host
+    /// starts while this app is away (`agentTemplates(for:)`). A test's
+    /// store has none unless it gives some.
+    var agentDefinitions: @MainActor () -> [AgentToolDefinition] = { [] }
+
+    /// What a tab's ID is in an agent template: the host puts the new tab's
+    /// ID wherever this is.
+    nonisolated static let agentTemplatePlaceholder = "00000000-0000-4000-8000-0000000000C7"
+
+    /// The app's agents as a new tab of the device would start them
+    /// (`RemoteLaunchSpec`, made for `agentTemplatePlaceholder`): the host
+    /// starts one for `cherry spawn agent` while this app is away
+    /// (docs/specs/agent-control-in-host.md, phase 4).
+    func agentTemplates(for id: UUID) -> [HostAgentTemplate] {
+        guard let device = launchDevice(id: id) else { return [] }
+        let placeholder = Self.agentTemplatePlaceholder
+        let locale = ProcessInfo.processInfo.environment.filter { RemoteLaunchSpec.isLocaleKey($0.key) }
+        return agentDefinitions().compactMap { agent in
+            let configuration = ShellProcessController.Configuration(
+                shellPath: RemoteLaunchSpec.defaultRemoteShell,
+                workingDirectory: "~",
+                processID: placeholder,
+                agentID: placeholder,
+                term: "xterm-256color",
+                initialSize: TerminalViewportSize(columns: 120, rows: 32),
+                startupCommand: agent.commandLine
+            )
+            let spec = RemoteLaunchSpec.make(for: configuration, device: device, localeEnvironment: locale)
+            guard !spec.argv.isEmpty else { return nil }
+            return HostAgentTemplate(name: agent.name, command: spec.argv, env: spec.environment, placeholder: placeholder)
+        }
+    }
+
     /// Makes the forwards of the devices connected now (once the app's
     /// control server started, which may be after they connected).
     func ensureMCPForwardsOfConnectedDevices() {
@@ -550,7 +586,8 @@ final class RemoteDeviceStore: ObservableObject {
             let socket = try await control.serveAgents(
                 owner: PersistentLocalSessions.remoteOwner(installationID: installationID),
                 machine: RemoteMCPLaunch.thisMacName,
-                directory: directory
+                directory: directory,
+                agents: agentTemplates(for: id)
             )
             let temporary = ((socket as NSString).deletingLastPathComponent as NSString).deletingLastPathComponent
             if device(id: id)?.userTemporaryDirectory != temporary, canWrite(),

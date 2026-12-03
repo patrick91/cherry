@@ -7,8 +7,8 @@
 //! app serves the socket again, requests naming it are still answered here.
 use crate::{
     agent_commands::{
-        activity, root_status, screen_lines, type_cherry_line, typed, Answer, Refusal, Tab, Tabs,
-        Words, REFERENCE_DATE,
+        activity, root_status, screen_lines, takes_line, type_cherry_line, typed, Answer, Refusal,
+        Tab, Tabs, Words, REFERENCE_DATE,
     },
     daemon::{log, Host},
 };
@@ -39,8 +39,6 @@ const MAX_PENDING: usize = 200;
 const QUIET_DONE: Duration = Duration::from_secs(2);
 const IDLE_HOLD: Duration = Duration::from_millis(1500);
 const WAKE_INTERVAL: Duration = Duration::from_secs(5);
-const TYPED_RECENTLY: Duration = Duration::from_secs(10);
-const SUBSCRIBER_QUIET: Duration = Duration::from_secs(2);
 const UNREAD_LIFETIME: Duration = Duration::from_secs(3600);
 const MATCH_SCAN: Duration = Duration::from_secs(1);
 const WAIT_CAP: u64 = 50_000;
@@ -680,29 +678,6 @@ fn wake_line(subscription: &Subscription) -> Option<(String, u64)> {
     ))
 }
 
-/// Whether the subscriber can take a line now (`subscriberTakesWakeLine`).
-fn takes_line(tab: &Tab, quiet_since: Instant) -> bool {
-    if tab.info.state != SessionState::Running || !tab.is_agent() {
-        return false;
-    }
-    let idle = match root_status(&tab.info) {
-        Some(_) => activity(&tab.info) == "idle",
-        None => true,
-    };
-    let typed_recently = typed()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&tab.info.id)
-        .is_some_and(|typed| typed.at.elapsed() < TYPED_RECENTLY);
-    idle && !typed_recently && quiet_since.elapsed() >= SUBSCRIBER_QUIET
-}
-
-/// When each subscriber's output last changed.
-fn subscriber_quiet() -> &'static Mutex<HashMap<String, (u64, Instant)>> {
-    static QUIET: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
-    QUIET.get_or_init(Default::default)
-}
-
 fn start_sampling(host: Arc<Host>) {
     if monitors().sampling.swap(true, Ordering::SeqCst) {
         return;
@@ -743,7 +718,6 @@ fn sample(host: &Arc<Host>) {
                     (owner, tabs)
                 })
                 .collect();
-            let mut quiet = subscriber_quiet().lock().unwrap_or_else(|e| e.into_inner());
             state.subscriptions.retain(|_, subscription| {
                 let tabs = &live[&subscription.owner];
                 match &subscription.subscriber {
@@ -760,19 +734,12 @@ fn sample(host: &Arc<Host>) {
                 let Some(tab) = tabs.get(&subscriber) else {
                     continue;
                 };
-                let output = tab.output();
-                let entry = quiet
-                    .entry(subscriber.clone())
-                    .or_insert((output, Instant::now()));
-                if entry.0 != output {
-                    *entry = (output, Instant::now());
-                }
                 let due = subscription.wake
                     && subscription.waiting == 0
                     && subscription
                         .last_wake
                         .is_none_or(|at| at.elapsed() >= WAKE_INTERVAL);
-                if !due || !takes_line(tab, entry.1) {
+                if !due || !takes_line(tab) {
                     continue;
                 }
                 if let Some((line, newest)) = wake_line(subscription) {

@@ -29,6 +29,8 @@ const COMMAND: &str = "cherry.command";
 const PROJECT: &str = "cherry.project";
 /// The orchestrator tab a worker the host spawned belongs to.
 pub(crate) const PARENT: &str = "cherry.parent";
+/// `host` on a session the host started itself.
+const SPAWNED_BY: &str = "cherry.spawned-by";
 
 /// Seconds from the Unix epoch to 2001-01-01, the app's date reference.
 pub(crate) const REFERENCE_DATE: f64 = 978_307_200.0;
@@ -41,7 +43,7 @@ const TURN_START_GRACE: Duration = Duration::from_secs(4);
 const SCREEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The commands the host answers; the rest need the app.
-pub const COMMANDS: [&str; 11] = [
+pub const COMMANDS: [&str; 13] = [
     "ls",
     "show",
     "read",
@@ -53,18 +55,40 @@ pub const COMMANDS: [&str; 11] = [
     "events",
     "unsubscribe",
     "subscriptions",
+    "spawn",
+    "task",
 ];
 
 /// Whether the command names something the host made (a subscription), so
 /// that the host answers it even while an app serves the socket.
-pub fn names_host_state(invocation: &Invocation) -> bool {
+pub fn names_host_state(host: &Host, invocation: &Invocation, session: Option<&str>) -> bool {
     let words = words(&invocation.arguments);
     match words.positionals.as_slice() {
         [command, id, ..] if command == "events" || command == "unsubscribe" => {
             crate::agent_monitors::is_host_subscription(id)
         }
-        _ => false,
+        positionals => {
+            crate::agent_tasks::names_host_state(host, positionals, session)
+                || spawned_by_host(host, session)
+        }
     }
+}
+
+/// Whether `session` is an agent the host spawned: the host answers what
+/// it can for it, since the app never gave it a token.
+fn spawned_by_host(host: &Host, session: Option<&str>) -> bool {
+    let Some(session) = session else {
+        return false;
+    };
+    let session = host.registry().sessions.get(session).cloned();
+    session.is_some_and(|session| {
+        session
+            .snapshot_info()
+            .tags
+            .get(SPAWNED_BY)
+            .map(String::as_str)
+            == Some("host")
+    })
 }
 
 /// A `runCommand` request, as far as the host reads it.
@@ -74,6 +98,8 @@ pub struct Invocation {
     pub standard_output_is_terminal: bool,
     pub standard_input_is_piped: bool,
     pub standard_input: Option<String>,
+    /// The caller's directory (`context.workingDirectory`).
+    pub working_directory: Option<String>,
 }
 
 /// The invocation in a request line (plain or in a device's envelope);
@@ -95,6 +121,11 @@ pub fn invocation(line: &str) -> Option<Invocation> {
         standard_input_is_piped: flag("standardInputIsPiped"),
         standard_input: command
             .get("standardInput")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        working_directory: command
+            .get("context")
+            .and_then(|context| context.get("workingDirectory"))
             .and_then(Value::as_str)
             .map(str::to_string),
     })
@@ -246,6 +277,10 @@ pub struct Caller<'a> {
     pub owner: &'a str,
     pub machine: &'a str,
     pub session: Option<String>,
+    /// The agent socket the request came on.
+    pub socket: &'a str,
+    /// The agents the app launches (`ServeAgents`).
+    pub templates: &'a [cherry_protocol::AgentTemplate],
 }
 
 /// The answer line for a command `answers` accepted.
@@ -311,6 +346,30 @@ fn run(host: &Arc<Host>, caller: &Caller, invocation: &Invocation) -> Outcome {
             tabs.find(Some(target)).and_then(|tab| press(&tab, bytes))
         }
         "whoami" => Ok(whoami(&tabs, caller)),
+        "spawn" if positionals.first().map(String::as_str) == Some("agent") => {
+            crate::agent_tasks::spawn(
+                host,
+                &crate::agent_tasks::Spawner {
+                    owner: caller.owner,
+                    session: caller.session.as_deref(),
+                    socket: caller.socket,
+                    templates: caller.templates,
+                    working_directory: invocation.working_directory.as_deref(),
+                },
+                &tabs,
+                positionals.get(1),
+                &words,
+                invocation.standard_input.as_deref(),
+            )
+        }
+        "task" => crate::agent_tasks::run(
+            host,
+            caller.owner,
+            caller.session.as_deref(),
+            positionals,
+            &words,
+            invocation.standard_input.as_deref(),
+        ),
         "subscribe" | "events" | "unsubscribe" | "subscriptions" => crate::agent_monitors::run(
             host,
             caller.owner,
@@ -328,6 +387,10 @@ fn run(host: &Arc<Host>, caller: &Caller, invocation: &Invocation) -> Outcome {
     match result {
         Ok(value) if human => Outcome::output(render(command, &value)),
         Ok(value) => Outcome::output(value.to_string()),
+        Err(Refusal("needs_standard_input", _)) => Outcome {
+            needs_standard_input: true,
+            ..Outcome::default()
+        },
         Err(Refusal("usage", message)) => Outcome {
             standard_error: message,
             exit_code: 2,
@@ -767,6 +830,43 @@ pub(crate) fn type_bytes(tab: &Tab, data: &[u8]) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// When `tab`'s output last changed, as far as the host looked: the first
+/// look counts as a change.
+pub(crate) fn quiet_since(tab: &Tab) -> Instant {
+    static SEEN: OnceLock<Mutex<HashMap<String, (u64, Instant)>>> = OnceLock::new();
+    let mut seen = SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let output = tab.output();
+    let entry = seen
+        .entry(tab.info.id.clone())
+        .or_insert((output, Instant::now()));
+    if entry.0 != output {
+        *entry = (output, Instant::now());
+    }
+    entry.1
+}
+
+/// Whether an agent can take a line of Cherry's now: running, idle (as
+/// it reports, else its output still for 2 s), and nothing typed into it
+/// for 10 s (`subscriberTakesWakeLine`).
+pub(crate) fn takes_line(tab: &Tab) -> bool {
+    if tab.info.state != SessionState::Running || !tab.is_agent() {
+        return false;
+    }
+    let idle = match root_status(&tab.info) {
+        Some(_) => activity(&tab.info) == "idle",
+        None => true,
+    };
+    let typed_recently = typed()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tab.info.id)
+        .is_some_and(|typed| typed.at.elapsed() < Duration::from_secs(10));
+    idle && !typed_recently && quiet_since(tab).elapsed() >= Duration::from_secs(2)
+}
+
 /// Types a line of Cherry's (a wake line) into an agent: its text, then
 /// Enter on its own, under the tab's typing lock.
 pub(crate) fn type_cherry_line(tab: &Tab, text: &str) -> Result<(), Refusal> {
@@ -1125,10 +1225,9 @@ mod tests {
             format!(r#"{{"cherryAuth":{{"token":"t","processID":"p"}},"request":{plain}}}"#);
         assert_eq!(super::invocation(&wrapped).unwrap(), invocation);
         assert!(super::invocation(r#"{"appInfo":{}}"#).is_none());
-        let spawn =
-            super::invocation(r#"{"runCommand":{"_0":{"arguments":["spawn","agent","x"]}}}"#)
-                .unwrap();
-        assert!(!answers(&spawn));
+        let todo =
+            super::invocation(r#"{"runCommand":{"_0":{"arguments":["todo","ls"]}}}"#).unwrap();
+        assert!(!answers(&todo));
     }
 
     #[test]

@@ -146,14 +146,43 @@ thread, not the daemon.
 
 ### Phase 4: spawning and tasks
 
-The app pushes launch templates (per agent CLI: command, flags, approvals,
-environment, colours) to each host it connects to; `agentd` keeps them, and
-`spawn_agent`, tasks and runs (`AgentTasks.swift`) move into it with their
-state saved on that Mac (an import of `agent-tasks.json` once). A spawned
-worker is a session tagged `cherry.parent` (its orchestrator's tab), its
-project and window; the app shows it in that window when it next connects
-(adoption by tag, which device windows gain). The sidebar's task marks and
-worker summaries become projections of `agentd`'s events.
+`ServeAgents` carries the app's agents as templates (`AgentTemplate`: each
+configured, launchable agent as a new tab of that Mac would start it, the
+argv and environment `RemoteLaunchSpec` makes, built for a placeholder tab
+ID; `RemoteDeviceStore.agentTemplates(for:)`). The host keeps them with the
+binding. While no app serves the socket it answers `cherry spawn agent NAME`
+(`Host/crates/cherry-host/src/agent_tasks.rs`): it creates the session
+itself (`connection::create`) with the new tab's ID in place of the
+placeholder, the served socket as `CHERRY_CONTROL_SOCKET`, no token, and the
+tags an app's tab has (`cherry.tab`, `cherry.kind` agent, `cherry.agent`,
+`cherry.project` and `cherry.window` of the caller) plus `cherry.parent`
+(the caller's tab) and `cherry.spawned-by` `host`. With `--task` it records
+a task in the caller's run and types the app's kickoff line once the agent
+is ready (it reports idle, or printed something and went still for 1.5 s);
+with `--message`, that message.
+
+`cherry task mine|report|progress|get|list|wait|cancel` follow the app's
+shapes and rules as the host can: the worker is the caller's session,
+reports are checked against the result schema (type, required, properties,
+`additionalProperties: false`, items, enum, minItems), progress and
+`--awaiting-approval`, `wait` with `any`/`all` and cursors. A sampler (every
+500 ms while a task is open) fails a worker that exited, cancels one whose
+session went, marks `needs_input` from its status record, retypes the
+kickoff of a worker that never fetched its task (3 at most), nudges once a
+worker that ended its turn without a report and then settles it
+`no_report` with its screen's tail, and types the run's settle and approval
+wake lines into the orchestrator. Tasks and runs are saved in the state
+directory (`agent-tasks.json`, 0600) and survive the daemon.
+
+Tasks and runs the host made are `task-h…`/`run-h…`. The host answers, even
+once an app serves the socket again: commands naming one, `task
+mine|report|progress` of a worker it spawned, `task wait|list` of an
+orchestrator with an open run of its own, and every command it can answer
+for an agent it spawned (the app never gave that agent a token).
+
+What is not done: the app does not show a worker the host spawned in its
+window when it reconnects (it is one of Background Sessions'), and its
+sidebar has no marks for the host's tasks.
 
 ### Phase 5
 
@@ -166,5 +195,5 @@ still need.
 - [x] 1: agent socket and relay.
 - [x] 2: session commands in the host.
 - [x] 3: monitors and wake lines in the host.
-- [ ] 4: spawn and tasks.
+- [x] 4: spawn and tasks in the host.
 - [ ] 5: cleanup.

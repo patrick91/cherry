@@ -1,5 +1,6 @@
 mod agent_commands;
 mod agent_monitors;
+mod agent_tasks;
 mod agents;
 mod connection;
 mod daemon;

@@ -260,3 +260,179 @@ fn an_agent_socket_needs_a_cherry_directory_name_and_keeps_away_from_a_live_list
     let _ = fs::remove_file(&socket);
     let _ = fs::remove_dir(socket.parent().unwrap());
 }
+
+/// A `runCommand` line of `cherry` with `words`.
+fn command_line(words: &[&str], standard_input: Option<&str>) -> String {
+    let mut command = serde_json::json!({
+        "arguments": words,
+        "standardOutputIsTerminal": false,
+        "standardInputIsPiped": false,
+    });
+    if let Some(text) = standard_input {
+        command["standardInput"] = text.into();
+    }
+    serde_json::json!({"runCommand": {"_0": command}}).to_string()
+}
+
+/// What a command printed: its output as JSON, or its error line and exit.
+fn run_command(socket: &Path, words: &[&str], standard_input: Option<&str>) -> serde_json::Value {
+    let answer = ask(socket, &command_line(words, standard_input));
+    let value: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let result = value["result"]["runCommand"]["_0"].clone();
+    assert!(result.is_object(), "{answer}");
+    if result["exitCode"] == 0 && result["needsStandardInput"].is_null() {
+        serde_json::from_str(result["standardOutput"].as_str().unwrap()).unwrap()
+    } else {
+        result
+    }
+}
+
+fn create_tab(
+    host: &Host,
+    owner: &str,
+    tab: &str,
+    kind: &str,
+    name: &str,
+    command: &[&str],
+) -> SessionInfo {
+    let reply = host.call(ClientMessage::Create {
+        request_id: Uuid::new_v4().to_string(),
+        name: name.into(),
+        cwd: "/tmp".into(),
+        command: command.iter().map(|word| word.to_string()).collect(),
+        env: Default::default(),
+        cols: 80,
+        rows: 24,
+        owner: Some(owner.into()),
+        tags: [
+            ("cherry.tab".to_string(), tab.to_string()),
+            ("cherry.kind".to_string(), kind.to_string()),
+            ("cherry.project".to_string(), "/work/app".to_string()),
+        ]
+        .into(),
+        colors: None,
+        cell_width: None,
+        cell_height: None,
+    });
+    match reply {
+        ServerMessage::Created { session } => session,
+        other => panic!("create failed: {other:?}"),
+    }
+}
+
+#[test]
+fn with_no_app_the_host_answers_the_session_commands_itself() {
+    let host = Host::new();
+    let directory = directory_name();
+    let socket = App::connect(&host).serve(&directory);
+    // The app went: its tabs are still the owner's.
+    wait_for("the app's connection to close", || {
+        ask(&socket, "{}").contains("is not connected")
+    });
+
+    let shell_tab = Uuid::new_v4().to_string();
+    let agent_tab = Uuid::new_v4().to_string();
+    create_tab(
+        &host,
+        "Cherry@test",
+        &shell_tab,
+        "terminal",
+        "cat",
+        &["/bin/cat"],
+    );
+    create_tab(
+        &host,
+        "Cherry@test",
+        &agent_tab,
+        "agent",
+        "Echo",
+        &[
+            "/bin/sh",
+            "-c",
+            "while read line; do echo \"got:$line\"; done",
+        ],
+    );
+    create_tab(
+        &host,
+        "Other",
+        &Uuid::new_v4().to_string(),
+        "terminal",
+        "theirs",
+        &["/bin/cat"],
+    );
+
+    let listed = run_command(&socket, &["ls"], None);
+    let names: Vec<&str> = listed["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|process| process["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["cat", "Echo"], "{listed}");
+    assert_eq!(listed["processes"][0]["id"], shell_tab.to_uppercase());
+    assert_eq!(listed["processes"][1]["kind"], "agent");
+    let agents = run_command(&socket, &["ls", "--kind", "agent"], None);
+    assert_eq!(agents["processes"].as_array().unwrap().len(), 1);
+    let elsewhere = run_command(&socket, &["ls", "--project-root", "/elsewhere"], None);
+    assert_eq!(elsewhere["processes"].as_array().unwrap().len(), 0);
+
+    // A terminal gets the line and Enter.
+    let sent = run_command(&socket, &["send", "cat", "hello"], None);
+    assert_eq!(sent["sent_bytes"], 6, "{sent}");
+    wait_for("cat to echo the line", || {
+        let read = run_command(&socket, &["read", &shell_tab[..8]], None);
+        read["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|line| *line == "hello")
+            .count()
+            == 2
+    });
+
+    // An agent: its message, then a wait until its output went quiet.
+    let sent = run_command(&socket, &["send", "Echo", "do it", "--quiet", "300"], None);
+    assert_eq!(sent["wait"]["reason"], "idle", "{sent}");
+    assert!(
+        sent["output"]["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line == "got:do it"),
+        "{sent}"
+    );
+    // Text on standard input is asked for, then sent.
+    let asked = run_command(&socket, &["send", "Echo", "-"], None);
+    assert_eq!(asked["needsStandardInput"], true, "{asked}");
+    let sent = run_command(&socket, &["send", "Echo", "-", "--no-wait"], Some("piped"));
+    assert_eq!(sent["sent_bytes"], 6, "{sent}");
+    let waited = run_command(&socket, &["wait", "Echo", "--quiet", "300"], None);
+    assert_eq!(waited["reason"], "idle", "{waited}");
+    assert!(waited["output"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|line| line == "got:piped"));
+
+    // Keys: Control-C ends cat.
+    let pressed = run_command(&socket, &["keys", "cat", "ctrl-c"], None);
+    assert_eq!(pressed["sent_bytes"], 1);
+    wait_for("cat to exit", || {
+        run_command(&socket, &["show", "cat"], None)["process"]["state"]
+            .as_str()
+            .is_some_and(|state| state.starts_with("exit"))
+    });
+
+    // Errors keep the app's codes; other commands need the app.
+    let missing = run_command(&socket, &["read", "nothing"], None);
+    assert_eq!(missing["exitCode"], 1);
+    assert_eq!(
+        missing["standardError"],
+        "process_not_found: No Cherry process exists with name nothing.\n"
+    );
+    let theirs = run_command(&socket, &["show", "theirs"], None);
+    assert_eq!(theirs["exitCode"], 1, "another owner's tab: {theirs}");
+    let spawn = ask(&socket, &command_line(&["spawn", "agent", "x"], None));
+    assert_eq!(error_code(&spawn), "cherry_unreachable");
+    end_sessions(&host.dir().join("host.sock"));
+}

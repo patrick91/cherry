@@ -103,6 +103,9 @@ pub struct Session {
     linked: Arc<AtomicBool>,
     /// Lets the worker begin (see `start`).
     start: Mutex<Option<SyncSender<()>>>,
+    /// The output offset: how many bytes of output the program wrote, as
+    /// the holder counts them (agent commands' `output_version`).
+    pub output: Arc<AtomicU64>,
 }
 
 pub enum Command {
@@ -786,8 +789,10 @@ impl Session {
         let kill_requested = Arc::new(AtomicBool::new(false));
         let input = Arc::new(InputGate::default());
         let linked = Arc::new(AtomicBool::new(true));
+        let output = Arc::new(AtomicU64::new(offset));
         let (start, started) = mpsc::sync_channel(1);
         let session = Arc::new(Self {
+            output: output.clone(),
             info: info.clone(),
             tx,
             wake: wake.clone(),
@@ -815,6 +820,7 @@ impl Session {
             input,
             unacknowledged: 0,
             offset,
+            output,
             grid_due: None,
             grid_changed: None,
             typist: None,
@@ -1098,6 +1104,8 @@ struct Worker {
     unacknowledged: usize,
     /// The output offset: where the holder's next output starts.
     offset: u64,
+    /// `offset`, shared with the session (`Session::output`).
+    output: Arc<AtomicU64>,
     /// When to apply a settled grid change, and its target.
     grid_due: Option<(Instant, (u16, u16))>,
     /// When the grid last changed size.
@@ -1734,6 +1742,7 @@ impl Worker {
         // The holder counts the stream; the two agree unless a frame was
         // lost, and then the holder's count is the truth.
         self.offset = offset + data.len() as u64;
+        self.output.store(self.offset, Ordering::SeqCst);
         if self.attached.is_empty() || data.is_empty() {
             return;
         }

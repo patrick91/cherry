@@ -184,10 +184,23 @@ What is not done: the app does not show a worker the host spawned in its
 window when it reconnects (it is one of Background Sessions'), and its
 sidebar has no marks for the host's tasks.
 
-### Phase 5
+### Phase 5: the app takes the host's workers back
 
-The Swift twins of what moved are deleted, except what native tabs (no host)
-still need.
+A device window adopts the agents its host spawned while the app was away
+(`RepositoryWorkspace.watchHostSpawnedAgents`): a session of this
+installation tagged `cherry.spawned-by` `host`, with the window's own window
+tag (none for the primary) and project, that no tab shows, becomes a tab of
+that window as soon as the hosting's control lists it, nested under the
+agent its `cherry.parent` names. Device windows run no orphan scan (it
+compares creation times with this Mac's clock); these are told by their tag
+alone. Their tasks and runs stay the host's (above), so the orchestrator's
+`cherry task wait` goes on answering from the host after the app is back.
+
+The Swift tool layer, tasks and monitors stay. The plan was to delete them
+once the host had them all, but the host answers for a device's agents only
+while no app serves them (the deviation above), and This Mac's tabs and
+native tabs never go through a host's agent socket: the app keeps answering
+those, and answers device agents again once it is back.
 
 ## Phase status
 
@@ -196,4 +209,4 @@ still need.
 - [x] 2: session commands in the host.
 - [x] 3: monitors and wake lines in the host.
 - [x] 4: spawn and tasks in the host.
-- [ ] 5: cleanup.
+- [x] 5: the app adopts the host's workers; the Swift tool layer stays (see Phase 5).

@@ -353,9 +353,11 @@ final class RemoteMCPForwards {
 
     enum State: Equatable {
         case making
-        /// Forwarded on the master at `controlPath`, from `remoteSocket`
-        /// there to `localSocket` here.
-        case up(controlPath: String, remoteSocket: String, localSocket: String)
+        /// Forwarded on the master at `controlPath` (its start `master`,
+        /// `HostSSHMasterManager.upMaster`: a master that restarted at the
+        /// same path has no forward), from `remoteSocket` there to
+        /// `localSocket` here.
+        case up(controlPath: String, master: Int, remoteSocket: String, localSocket: String)
         case failed(String)
     }
 
@@ -367,6 +369,14 @@ final class RemoteMCPForwards {
     /// script found it (`RemoteDeviceStore` records it for launches).
     var temporaryDirectoryFound: @MainActor (_ deviceID: UUID, _ directory: String) -> Void = { _, _ in }
     var masterTimeout: TimeInterval = 20
+    /// Whether the device's forward should be up now (its control is
+    /// connected: `RemoteDeviceStore` sets it). While it should, a forward
+    /// that failed is made again after `retryDelay` (doubling up to its
+    /// maximum), and one whose master stopped as soon as a master is up
+    /// again: a master restarted under a control that stayed connected
+    /// gets its forward back without waiting for a reconnect.
+    var keeps: @MainActor (_ deviceID: UUID) -> Bool = { _ in false }
+    var retryDelay: (initial: TimeInterval, maximum: TimeInterval) = (2, 60)
 
     private(set) var states: [UUID: State] = [:]
     private var targets: [UUID: Target] = [:]
@@ -374,6 +384,9 @@ final class RemoteMCPForwards {
     /// Increases with every stop of a device: a forward being made when it
     /// stops never takes effect (checked after each await).
     private var generations: [UUID: Int] = [:]
+    /// A retry scheduled for the device, and how many failed in a row.
+    private var retries: [UUID: Task<Void, Never>] = [:]
+    private var failures: [UUID: Int] = [:]
     private nonisolated(unsafe) var stopObserver: NSObjectProtocol?
 
     /// The app's server, once a window started it.
@@ -399,11 +412,18 @@ final class RemoteMCPForwards {
     @discardableResult
     func ensure(_ target: Target) async -> State {
         targets[target.deviceID] = target
-        if case .up(let controlPath, _, _)? = states[target.deviceID],
-           masters.controlPathIfUp(for: target.destination) == controlPath {
+        if case .up(let controlPath, let master, _, _)? = states[target.deviceID],
+           let up = masters.upMaster(for: target.destination), up.controlPath == controlPath, up.start == master {
             return states[target.deviceID]!
         }
-        if let pending = pending[target.deviceID] { return await pending.value }
+        if let pending = pending[target.deviceID] {
+            let state = await pending.value
+            // Made on a master that stopped meanwhile: made again on this one.
+            if case .up(_, let master, _, _) = state, let up = masters.upMaster(for: target.destination), up.start != master, keeps(target.deviceID) {
+                return await ensure(target)
+            }
+            return state
+        }
         states[target.deviceID] = .making
         let generation = generations[target.deviceID, default: 0]
         let task = Task { @MainActor in
@@ -423,8 +443,31 @@ final class RemoteMCPForwards {
         if generations[target.deviceID, default: 0] == generation {
             pending[target.deviceID] = nil
             states[target.deviceID] = state
+            switch state {
+            case .up: failures[target.deviceID] = nil
+            case .failed: scheduleRetry(of: target.deviceID, generation: generation)
+            case .making: break
+            }
         }
         return state
+    }
+
+    /// Makes the device's forward again after a delay (the next of
+    /// `retryDelay`'s), while it `keeps` it and nothing stopped it meanwhile.
+    private func scheduleRetry(of deviceID: UUID, generation: Int, delay: TimeInterval? = nil) {
+        guard keeps(deviceID), retries[deviceID] == nil else { return }
+        let attempt = failures[deviceID, default: 0]
+        failures[deviceID] = attempt + 1
+        let wait = delay ?? min(retryDelay.initial * pow(2, Double(attempt)), retryDelay.maximum)
+        retries[deviceID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard let self, !Task.isCancelled else { return }
+            self.retries[deviceID] = nil
+            guard self.generations[deviceID, default: 0] == generation, self.keeps(deviceID),
+                  let target = self.targets[deviceID]
+            else { return }
+            await self.ensure(target)
+        }
     }
 
     /// Throws `stopped` once the device's forward was stopped after
@@ -471,6 +514,11 @@ final class RemoteMCPForwards {
         temporaryDirectoryFound(deviceID, temporary)
         let remote = directory + "/control.sock"
         let local = try server.addDeviceListener(deviceID: deviceID)
+        // The master the forward is made on: taken before it, so a master
+        // that restarts meanwhile leaves an older start, never a newer one.
+        guard let master = masters.upMaster(for: target.destination), master.controlPath == controlPath else {
+            throw RemoteMCPForwardError.noConnection(machine: target.machine)
+        }
         let result = await shell.runMasterCommand(
             Self.commandArguments("forward", remote: remote, local: local.path, controlPath: controlPath, destination: target.destination)
         )
@@ -492,7 +540,7 @@ final class RemoteMCPForwards {
                 ? RemoteMCPForwardError.refused(machine: target.machine, reason: reason)
                 : RemoteMCPForwardError.failed(machine: target.machine, reason: reason)
         }
-        return .up(controlPath: controlPath, remoteSocket: remote, localSocket: local.path)
+        return .up(controlPath: controlPath, master: master.start, remoteSocket: remote, localSocket: local.path)
     }
 
     /// Ends the device's forward (the device was removed, or tests): a
@@ -501,11 +549,13 @@ final class RemoteMCPForwards {
     func stop(deviceID: UUID) async {
         generations[deviceID, default: 0] += 1
         pending[deviceID] = nil
+        retries.removeValue(forKey: deviceID)?.cancel()
+        failures[deviceID] = nil
         let target = targets.removeValue(forKey: deviceID)
         let state = states.removeValue(forKey: deviceID)
         server()?.removeDeviceListener(deviceID: deviceID)
-        guard let target, case .up(let controlPath, let remote, let local)? = state,
-              masters.controlPathIfUp(for: target.destination) == controlPath
+        guard let target, case .up(let controlPath, let master, let remote, let local)? = state,
+              let up = masters.upMaster(for: target.destination), up.controlPath == controlPath, up.start == master
         else { return }
         var shell = await shell()
         shell.controlPath = controlPath
@@ -524,11 +574,17 @@ final class RemoteMCPForwards {
     }
 
     /// The master stopped: forwards made through it went with it (its
-    /// socket there stays until the next forward removes it). The next
-    /// connection of the device's control makes it again.
+    /// socket there stays until the next forward removes it). One being made
+    /// keeps the start of the master it was made on, which no later master
+    /// has. While the device keeps its forward, it is made again at once
+    /// (`ensure` waits for the master to come back); otherwise the next
+    /// connection of the device's control makes it.
     func masterStopped(_ destination: String) {
         for (id, target) in targets where target.destination == destination {
             if case .up? = states[id] { states[id] = nil }
+            failures[id] = nil
+            retries.removeValue(forKey: id)?.cancel()
+            scheduleRetry(of: id, generation: generations[id, default: 0], delay: 0)
         }
     }
 
